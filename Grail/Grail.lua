@@ -3457,6 +3457,7 @@ frame:RegisterEvent("GOSSIP_ENTER_CODE")	-- gossipIndex
 --					local criterionName = GetAchievementCriteriaInfoByID(achievementId, criterionId)
 --					self:_AddTrackingMessage("Criterion earned: "..criterionName.." ("..criterionId..") for achievement "..achievementName.." ("..achievementId..")")
 					self:_AddTrackingMessage("Criterion earned: "..criterionName.." for achievement "..achievementName.." ("..achievementId..")")
+					self:_AddTrackingMessage("Coordinates earned: " .. tostring(self:Coordinates()))
 				end
 			end,
 
@@ -3532,6 +3533,11 @@ if self.GDE.debug then print("GARRISON_BUILDING_UPDATE ", buildingId) end
 			['ITEM_TEXT_READY'] = function(self, frame, ...)
 				local targetName, npcId, coordinates = self:TargetInformation()
 				local questToComplete = self._ItemTextBeginList[npcId]
+				-- Record every readable object, not only the ones already tied to a quest, so unknown
+				-- books and plaques can be matched to quests later.
+				if self.GDE.debug or self.GDE.tracking then
+					self:_AddTrackingMessage(strformat("ITEM_TEXT_READY | Target: %s (%d) | Coords: %s", tostring(targetName), tonumber(npcId) or -1, tostring(coordinates)))
+				end
 				if nil ~= questToComplete then
 					self:_MarkQuestComplete(questToComplete, true)
 					local message = strformat("ITEM_TEXT_READY completes %d | Target: %s (%d) | Coords: %s", questToComplete, tostring(targetName), tonumber(npcId) or -1, tostring(coordinates))
@@ -9836,8 +9842,18 @@ end
 			self:_AddTrackingMessage("Coordinates earned: " .. Grail:Coordinates())
 		end,
 
+		-- Returns " (name)" for a major faction so tracking messages are readable without
+		-- looking up the id, or "" when the API or the faction is unavailable.  The name is
+		-- appended so the existing message layout stays intact for anything that parses it.
+		_MajorFactionNameSuffix = function(self, factionId)
+			if not (C_MajorFactions and C_MajorFactions.GetMajorFactionData) then return "" end
+			local data = C_MajorFactions.GetMajorFactionData(tonumber(factionId) or factionId)
+			if data and data.name then return " (" .. data.name .. ")" end
+			return ""
+		end,
+
 		_HandleEventMajorFactionUnlocked = function(self, factionId)
-			local message = "Major faction unlocked: " .. factionId
+			local message = "Major faction unlocked: " .. factionId .. self:_MajorFactionNameSuffix(factionId)
 			if self.GDE.debug then
 				print(message)
 			end
@@ -9846,7 +9862,7 @@ end
 		end,
 
 		_HandleEventMajorFactionRenownLevelChanged = function(self, factionId, newRenownLevel, oldRenownLevel)
-			local message = "Major faction: " .. factionId .. " renown changed from " .. oldRenownLevel .. " to " .. newRenownLevel
+			local message = "Major faction: " .. factionId .. " renown changed from " .. oldRenownLevel .. " to " .. newRenownLevel .. self:_MajorFactionNameSuffix(factionId)
 			if self.GDE.debug then
 				print(message)
 			end
