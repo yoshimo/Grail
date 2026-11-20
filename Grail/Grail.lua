@@ -5708,7 +5708,8 @@ if self.GDE.debug then print("GARRISON_BUILDING_UPDATE ", buildingId) end
 			self.invalidateControl[self.invalidateGroupCurrentWorldQuests] = {}
 --			self.availableWorldQuests = {}
 
-			local mapIdsForWorldQuests = { 14, 62, 241, 625, 627, 630, 634, 641, 646, 650, 680, 790, 830, 882, 885, 862, 863, 864, 895, 896, 942, 1161, 1355, 1462, 1525, 1527, 1530, 1533, 1536, 1543, 1565, 1970, 2022, 2023, 2024, 2025, 2085, 2112, 2133, 2151, 2200, 2213, 2214 ,2215, 2248, 2255, 2256, 2346, 2369, 2371, 2472}
+			-- Midnight: 2393 Silvermoon City, 2395 Eversong Woods, 2405 Voidstorm, 2413 Harandar, 2424 Isle of Quel'Danas, 2437 Zul'Aman; zone maps inside them: 2444 Slayer's Rise (in 2405), 2536 Atal'Aman (in 2437)
+			local mapIdsForWorldQuests = { 14, 62, 241, 625, 627, 630, 634, 641, 646, 650, 680, 790, 830, 882, 885, 862, 863, 864, 895, 896, 942, 1161, 1355, 1462, 1525, 1527, 1530, 1533, 1536, 1543, 1565, 1970, 2022, 2023, 2024, 2025, 2085, 2112, 2133, 2151, 2200, 2213, 2214 ,2215, 2248, 2255, 2256, 2346, 2369, 2371, 2472, 2393, 2395, 2405, 2413, 2424, 2437, 2444, 2536}
 
 			for _, mapId in pairs(mapIdsForWorldQuests) do
 				self:_PrepareWorldQuestSelfNPCs(mapId)
@@ -5811,7 +5812,11 @@ if self.GDE.debug then print("GARRISON_BUILDING_UPDATE ", buildingId) end
 							v.questId = v.questID
 						end
 						if nil ~= v.questId then
-							self:_LearnWorldQuest(v.questId, v.mapID, v.x, v.y, v.isDaily)
+							-- Since Midnight the task list also holds ordinary quests that a quest giver offers
+							-- (isQuestStart), hub quests for example.  They are no world quests, so nothing is learned here.
+							if not (v.isQuestStart and C_QuestLog.IsWorldQuest and not C_QuestLog.IsWorldQuest(v.questId)) then
+								self:_LearnWorldQuest(v.questId, v.mapID, v.x, v.y, v.isDaily)
+							end
 	--						self.availableWorldQuests[v.questId] = true
 							tinsert(self.invalidateControl[self.invalidateGroupCurrentWorldQuests], v.questId)
 							C_TaskQuest.GetQuestTimeLeftMinutes(v.questId)	-- attempting to prime the system, because first calls do not work
@@ -5952,7 +5957,10 @@ if self.GDE.debug then print("GARRISON_BUILDING_UPDATE ", buildingId) end
 			if tagId == 268 or tagId == 271 then return end	-- It turns out tagName is localized so tagId is the smarter comparison.
 			local professionRequirement = self._LearnedWorldQuestProfessionMapping[tagId]
 			local typeModifier = self._LearnedWorldQuestTypeMapping[tagId]
-			local typeValue = tagId and 262144 or (isDaily and 2 or 0)
+			-- Only real world quests get the world quest bit.  Since Midnight the task list also holds group,
+			-- dungeon, raid and important quests, which have a quest tag but are no world quests.
+			local isWorldQuest = tagId and (nil == C_QuestLog.IsWorldQuest or C_QuestLog.IsWorldQuest(questId))
+			local typeValue = isWorldQuest and 262144 or (isDaily and 2 or 0)
 
 			if nil ~= professionRequirement then
 				pCodeToAdd = pCodeToAdd .. '+P' .. professionRequirement .. '001'
