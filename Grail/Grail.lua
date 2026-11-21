@@ -3307,6 +3307,7 @@ frame:RegisterEvent("GOSSIP_ENTER_CODE")	-- gossipIndex
 								securecallfunction(function() self:_ScanMapQuestPins(mapID) end)
 							end)
 						end)
+						self:_EnsureQuestLineFrame()
 					end
 
 					self.timings.AddonLoaded = 	debugprofilestop() - debugStartTime
@@ -7021,15 +7022,19 @@ if self.GDE.debug then print("GARRISON_BUILDING_UPDATE ", buildingId) end
 			end
 		end,
 
-		-- Removes entries from GDE.observedQuestLocations whose quest giver (A: code) already
+		-- Removes entries from GDE.observedQuestLocations and GDE.observedQuestOffers whose quest giver (A: code) already
 		-- has a matching location in the database.  "Matching" means the same mapID and a
 		-- euclidean distance within locationCloseness (stored in percent-coordinate space, same
 		-- as the NPC location tables).  The observed pin coordinates arrive as normalized (0-1)
 		-- values, so they are multiplied by 100 before comparison.
-		_CleanDatabaseObservedQuestLocations = function(self)
-			if nil == self.GDE.observedQuestLocations then return end
+		_CleanDatabaseObservedQuestLocations = function(self, observed)
+			if nil == observed then
+				self:_CleanDatabaseObservedQuestLocations(self.GDE.observedQuestLocations or {})
+				self:_CleanDatabaseObservedQuestLocations(self.GDE.observedQuestOffers or {})
+				return
+			end
 			local toRemove = {}
-			for questId, obs in pairs(self.GDE.observedQuestLocations) do
+			for questId, obs in pairs(observed) do
 				-- Convert normalized pin coordinates to percent-coordinate space for comparison
 				local obsStructure = { mapArea = obs.mapID, x = obs.x * 100, y = obs.y * 100 }
 				local codeString = self.questCodes[questId]
@@ -7064,7 +7069,7 @@ if self.GDE.debug then print("GARRISON_BUILDING_UPDATE ", buildingId) end
 				end
 			end
 			for questId in pairs(toRemove) do
-				self.GDE.observedQuestLocations[questId] = nil
+				observed[questId] = nil
 			end
 		end,
 
@@ -9918,19 +9923,156 @@ end
 			end
 		end,
 
+		-- Returns the quest offers Blizzard shows on a map, keyed by quest id:
+		-- { kind = "offer" | "campaign_offer" | "task", x = ..., y = ..., name = ..., hub = areaPoiID or nil }.
+		-- These are the functions Blizzard builds its quest offer and quest hub pins from, so no
+		-- map pin frame is touched.  Each part is skipped when its API does not exist.
+		_MapQuestOffers = function(self, uiMapID)
+			local offers = {}
+			if not uiMapID then return offers end
+			local function add(questID, kind, x, y, name)
+				questID = tonumber(questID)
+				if questID and questID > 0 and nil == offers[questID] then
+					offers[questID] = { kind = kind, x = x, y = y, name = name }
+				end
+			end
+			if C_QuestLine and C_QuestLine.GetAvailableQuestLines then
+				local lines = C_QuestLine.GetAvailableQuestLines(uiMapID)
+				if lines then
+					for _, info in ipairs(lines) do
+						add(info.questID, info.isCampaign and "campaign_offer" or "offer", info.x, info.y, info.questName)
+					end
+				end
+				if C_QuestLine.GetForceVisibleQuests and C_QuestLine.GetQuestLineInfo then
+					local forced = C_QuestLine.GetForceVisibleQuests(uiMapID)
+					if forced then
+						for _, questID in ipairs(forced) do
+							local info = C_QuestLine.GetQuestLineInfo(questID, uiMapID)
+							if info then
+								add(info.questID, info.isCampaign and "campaign_offer" or "offer", info.x, info.y, info.questName)
+							end
+						end
+					end
+				end
+			end
+			if C_TaskQuest and C_TaskQuest.GetQuestsOnMap then
+				local tasks = C_TaskQuest.GetQuestsOnMap(uiMapID)
+				if tasks then
+					for _, task in ipairs(tasks) do
+						add(task.questID or task.questId, "task", task.x, task.y, nil)
+					end
+				end
+			end
+			-- A quest hub has no quest id of its own; Blizzard links the offers to their hub like this.
+			if next(offers) and C_AreaPoiInfo and C_AreaPoiInfo.GetQuestHubsForMap and C_QuestHub and C_QuestHub.IsQuestCurrentlyRelatedToHub then
+				local hubs = C_AreaPoiInfo.GetQuestHubsForMap(uiMapID)
+				if hubs and #hubs > 0 then
+					for questID, offer in pairs(offers) do
+						for _, hubID in ipairs(hubs) do
+							if C_QuestHub.IsQuestCurrentlyRelatedToHub(questID, hubID) then
+								offer.hub = hubID
+								break
+							end
+						end
+					end
+				end
+			end
+			return offers
+		end,
+
+		-- The detailed maps that the quest hubs on the given map link to, as {linkedMapID = hubID}.
+		_LinkedHubMaps = function(self, uiMapID)
+			local linked = {}
+			if C_AreaPoiInfo and C_AreaPoiInfo.GetQuestHubsForMap and C_AreaPoiInfo.GetAreaPOIInfo then
+				for _, hubID in ipairs(C_AreaPoiInfo.GetQuestHubsForMap(uiMapID) or {}) do
+					local info = C_AreaPoiInfo.GetAreaPOIInfo(uiMapID, hubID)
+					local linkedMapID = info and info.linkedUiMapID
+					if linkedMapID and linkedMapID ~= uiMapID and not self:_IsCoarseMap(linkedMapID) then
+						linked[linkedMapID] = hubID
+					end
+				end
+			end
+			return linked
+		end,
+
+		-- Listens to QUESTLINE_UPDATE, which the game sends when quest lines it was asked for are there.
+		-- Then the maps requested by _RequestQuestLinesForMap are scanned, and the shown map as well:
+		-- Blizzard's map requests its quest lines when it opens, so they often arrive only after the
+		-- scan that ran then (seen on the Isle of Quel'Danas, where the offers were missing that way).
+		-- The shown map is scanned at most once a second.
+		_EnsureQuestLineFrame = function(self)
+			if nil ~= self.questLineFrame then return end
+			if not (C_QuestLine and C_QuestLine.GetAvailableQuestLines) then return end
+			if C_EventUtils and C_EventUtils.IsEventValid and not C_EventUtils.IsEventValid("QUESTLINE_UPDATE") then return end
+			self.questLineFrame = CreateFrame("Frame")
+			self.questLineFrame:RegisterEvent("QUESTLINE_UPDATE")
+			self.questLineFrame:SetScript("OnEvent", function(_, _, requestRequired)
+				if requestRequired then return end
+				local pending = self.questLinePendingMaps or {}
+				self.questLinePendingMaps = {}
+				for mapID, hubID in pairs(pending) do
+					securecallfunction(function() self:_ScanMapQuestPins(mapID, hubID) end)
+				end
+				if WorldMapFrame and WorldMapFrame:IsShown() then
+					local mapID = WorldMapFrame:GetMapID()
+					local now = GetTime()
+					self.questLineShownScan = self.questLineShownScan or {}
+					if mapID and nil == pending[mapID] and now - (self.questLineShownScan[mapID] or -10) >= 1 then
+						self.questLineShownScan[mapID] = now
+						securecallfunction(function() self:_ScanMapQuestPins(mapID) end)
+					end
+				end
+			end)
+		end,
+
+		-- Asks the game to load the quest lines of a map that is not shown.  QUESTLINE_UPDATE tells
+		-- when they are there (Blizzard's map does the same for the shown map), and the map is
+		-- scanned again then.  At most one request per map every 30 seconds.
+		_RequestQuestLinesForMap = function(self, uiMapID, hubID)
+			if not (C_QuestLine and C_QuestLine.RequestQuestLinesForMap) then return end
+			if C_EventUtils and C_EventUtils.IsEventValid and not C_EventUtils.IsEventValid("QUESTLINE_UPDATE") then return end
+			local now = GetTime()
+			self.questLineRequests = self.questLineRequests or {}
+			if now - (self.questLineRequests[uiMapID] or -60) < 30 then return end
+			self.questLineRequests[uiMapID] = now
+			self.questLinePendingMaps = self.questLinePendingMaps or {}
+			self.questLinePendingMaps[uiMapID] = hubID or true
+			self:_EnsureQuestLineFrame()
+			C_QuestLine.RequestQuestLinesForMap(uiMapID)
+		end,
+
+		-- World, cosmic and continent maps show quests with coarse coordinates only.  Grail's own
+		-- continent table is used instead of C_Map.GetMapInfo, whose cached results must not be
+		-- read from tainted execution.
+		_IsCoarseMap = function(self, mapID)
+			mapID = tonumber(mapID)
+			return nil ~= mapID and (946 == mapID or 947 == mapID or nil ~= self.continents[mapID])
+		end,
+
 		---
-		--	Scans C_QuestLog.GetQuestsOnMap() for the given map and records each quest pin
-		--	position into GDE.observedQuestLocations[questID] = {mapID, x, y}.
-		--	This builds a passive dataset of "where each quest giver stands" that can be
-		--	used to verify or fill Grail NPC location data.  Only the most-recent
-		--	observation per quest is kept; later sightings overwrite earlier ones.
-		_ScanMapQuestPins = function(self, uiMapID)
+		--	Scans the given map and records positions into the saved variables:
+		--	GDE.observedQuestLocations[questID] = {mapID, x, y} for the quest pins from
+		--	C_QuestLog.GetQuestsOnMap() (Blizzard draws these for quests in the log, e.g. at their
+		--	objective or turn-in), and GDE.observedQuestOffers[questID] = {mapID, x, y, hub, kind} for the
+		--	quests offered on the map, i.e. where a quest can be picked up (hub is the quest hub's
+		--	areaPoiID when the offer belongs to one; kind is "offer", "campaign_offer" or "task" for world
+		--	quests and bonus objectives).  Only the most-recent observation per quest is
+		--	kept; later sightings overwrite earlier ones.  World and continent maps show quests
+		--	with coarse coordinates only, so their sightings merely fill gaps and never replace
+		--	an observation from a zone, dungeon or micro map.
+		--	The maps that quest hubs link to are scanned as well (linkedHubID is that hub then).
+		_ScanMapQuestPins = function(self, uiMapID, linkedHubID)
 			if not uiMapID then return end
 			if nil == self.GDE.observedQuestLocations then
 				self.GDE.observedQuestLocations = {}
 			end
 			local locs = self.GDE.observedQuestLocations
 			local seen = {}
+			-- A sighting on a coarse map is written only where nothing better is known.
+			local coarse = self:_IsCoarseMap(uiMapID)
+			local function mayWrite(old)
+				return not coarse or nil == old or self:_IsCoarseMap(old.mapID)
+			end
 
 			-- Blizzard quest pins visible on this map.
 			local pins = C_QuestLog.GetQuestsOnMap(uiMapID)
@@ -9939,25 +10081,31 @@ end
 					local questID = tonumber(pin.questID)
 					if questID then
 						seen[questID] = true
-						locs[questID] = {mapID = uiMapID, x = pin.x, y = pin.y}
+						if mayWrite(locs[questID]) then
+							locs[questID] = {mapID = uiMapID, x = pin.x, y = pin.y}
+						end
 					end
 				end
 			end
 
-			-- Quest hub POIs: may expose quests not yet shown as individual pins.
-			if C_AreaPoiInfo and C_AreaPoiInfo.GetQuestHubsForMap and C_AreaPoiInfo.GetAreaPOIInfo then
-				local hubs = C_AreaPoiInfo.GetQuestHubsForMap(uiMapID)
-				if hubs then
-					for _, areaPoiID in ipairs(hubs) do
-						local info = C_AreaPoiInfo.GetAreaPOIInfo(uiMapID, areaPoiID)
-						if info and info.position and info.questID and info.questID > 0 then
-							local questID = info.questID
-							if not seen[questID] then
-								seen[questID] = true
-								locs[questID] = {mapID = uiMapID, x = info.position.x, y = info.position.y}
-							end
-						end
+			-- Quest offers, i.e. where a quest can be picked up, kept apart from the pins above.
+			-- World quests and bonus objectives are kept as well (kind "task"), as nobody hands
+			-- them out, their location is where Grail places its stand-in quest giver, so the clean-up
+			-- at login can drop them once that giver is known on the same map.  A quest hub has no quest
+			-- id of its own (the upstream code looked for info.questID, which the API does not provide),
+			-- so hub quests come from the offers linked to the hub.
+			if nil == self.GDE.observedQuestOffers then
+				self.GDE.observedQuestOffers = {}
+			end
+			local offerLocs = self.GDE.observedQuestOffers
+			for questID, offer in pairs(self:_MapQuestOffers(uiMapID)) do
+				seen[questID] = true
+				if offer.x and offer.y and mayWrite(offerLocs[questID]) then
+					local hub = offer.hub
+					if nil == hub and "number" == type(linkedHubID) and C_QuestHub and C_QuestHub.IsQuestCurrentlyRelatedToHub and C_QuestHub.IsQuestCurrentlyRelatedToHub(questID, linkedHubID) then
+						hub = linkedHubID
 					end
+					offerLocs[questID] = {mapID = uiMapID, x = offer.x, y = offer.y, hub = hub, kind = offer.kind}
 				end
 			end
 
@@ -9966,6 +10114,17 @@ end
 			if self.GDE.tracking or self.GDE.debug then
 				for questID in pairs(seen) do
 					self:_LearnKCodesForQuestOnce(questID)
+				end
+			end
+
+			-- A quest hub can link to a more detailed map, like Silvermoon City (2393) for its hub on
+			-- the Eversong Woods map (2395).  Its quests are recorded there as well, as positions on
+			-- that map are far more precise.  World quests and hub quests of the task kind come at once,
+			-- offers along quest lines only after the game has loaded them for that map.
+			if not linkedHubID then
+				for linkedMapID, hubID in pairs(self:_LinkedHubMaps(uiMapID)) do
+					self:_ScanMapQuestPins(linkedMapID, hubID)
+					self:_RequestQuestLinesForMap(linkedMapID, hubID)
 				end
 			end
 
