@@ -12,7 +12,10 @@
 --		WARBAND_QUEST_COMPLETE	quests that became completed while this character was logged out
 --		GOSSIP_QUEST_LINK		the gossip option chosen right before such a quest completed
 --		BOOK_QUEST_LINK			the readable object opened right before such a quest completed
---		VIGNETTE_QUEST_LINK		a vignette that vanished right before such a quest completed
+--		VIGNETTE_QUEST_LINK		a vignette that vanished right before such a quest completed (late=N: it vanished
+--								N seconds after the quest was noticed)
+--		VIGNETTE_NO_LINK		a quest was found but no vignette vanished within the link window (with the vignettes
+--								still near the player, and how long combat delayed the comparison)
 --		VIGNETTE_REP_LINK		a vignette that vanished together with a reputation change
 --		QUESTPIN				quest offers that appear or disappear on the map after accepting or turning in a quest
 --								(trigger=reset:daily/... or reset:weekly/... when a quest reset happened in between)
@@ -69,6 +72,15 @@ local function playerMap()
 	return C_Map and C_Map.GetBestMapForUnit and C_Map.GetBestMapForUnit("player") or nil
 end
 
+local function playerPosition()
+	local mapId = playerMap()
+	if mapId and C_Map and C_Map.GetPlayerMapPosition then
+		local position = C_Map.GetPlayerMapPosition(mapId, "player")
+		if position then return position.x, position.y end
+	end
+	return nil, nil
+end
+
 local function guidPart(guid, position)
 	return (select(position, strsplit("-", guid)))
 end
@@ -107,8 +119,13 @@ function R.RunCheck()
 	if not enabled() or nil == R.completed then return end
 	if InCombatLockdown() then
 		R.pollAfterCombat = true
+		R.deferredAt = R.deferredAt or GetTime()
 		return
 	end
+	--  When combat delayed this comparison, vignettes are matched as of the moment it was
+	--  first due, because the vignette of a looted object vanishes right then.
+	local deferred = R.deferredAt
+	R.deferredAt = nil
 	if not (C_QuestLog and C_QuestLog.GetAllCompletedQuestIDs) then return end
 	local reason = R.pollReason or "unknown"
 	R.pollReason = nil
@@ -135,7 +152,7 @@ function R.RunCheck()
 		if #found > R.maxAtOnce then
 			log(strformat("LIGHT_QUEST_COMPLETE [%s]: %d quests appeared at once, treated as late quest data and not processed", reason, #found))
 		else
-			R.HandleNewlyCompleted(found, reason)
+			R.HandleNewlyCompleted(found, reason, deferred)
 		end
 	end
 end
@@ -164,8 +181,9 @@ end
 --	A quest Grail does not know as completed is reported and marked.  Unless the quest
 --	was just turned in the normal way, it is also matched against what the player did
 --	in the last few seconds.
-function R.HandleNewlyCompleted(found, reason)
+function R.HandleNewlyCompleted(found, reason, deferred)
 	local now = GetTime()
+	local linkNow = deferred or now
 	local coordinates
 	for _, questId in ipairs(found) do
 		local title = Grail:QuestName(questId) or "UNKNOWN"
@@ -178,7 +196,7 @@ function R.HandleNewlyCompleted(found, reason)
 		if nil == turnedInAt or (now - turnedInAt) > 3 * R.linkWindow then
 			R.LinkGossip(questId, title, now)
 			R.LinkBook(questId, title, now)
-			R.LinkVignettes(questId, now)
+			R.LinkVignettes(questId, linkNow, now)
 		end
 	end
 end
@@ -289,11 +307,12 @@ function R.VignetteSnapshot()
 		for _, guid in ipairs(guids) do
 			local info = C_VignetteInfo.GetVignetteInfo(guid)
 			if info then
-				local coordinates
+				local coordinates, px, py
 				if mapId and C_VignetteInfo.GetVignettePosition then
 					local position = C_VignetteInfo.GetVignettePosition(guid, mapId)
 					if position then
-						coordinates = strformat("%d:%.2f,%.2f", mapId, position.x * 100, position.y * 100)
+						px, py = position.x, position.y
+						coordinates = strformat("%d:%.2f,%.2f", mapId, px * 100, py * 100)
 					end
 				end
 				snapshot[guid] = {
@@ -301,6 +320,7 @@ function R.VignetteSnapshot()
 					spawn = guidPart(guid, 7),
 					name = info.name,
 					coords = coordinates,
+					x = px, y = py,
 					}
 			end
 		end
@@ -316,21 +336,22 @@ function R.OnVignettesUpdated()
 	local now = GetTime()
 	R.goneVignettes = R.goneVignettes or {}
 	for guid, entry in pairs(R.goneVignettes) do
-		if (now - entry.time) > 3 * R.linkWindow then
+		if (now - entry.time) > 3 * R.linkWindow and not R.deferredAt then
 			R.goneVignettes[guid] = nil
 		end
 	end
-	local anyGone = false
+	local fresh = {}
 	for guid, entry in pairs(previous) do
 		if nil == current[guid] and nil ~= entry.id then
 			entry.time = now
 			entry.linked = {}
 			R.goneVignettes[guid] = entry
-			anyGone = true
+			tinsert(fresh, entry)
 		end
 	end
-	if anyGone then
+	if #fresh > 0 then
 		R.LinkReputation(now)
+		R.LinkWaiting(now, fresh)
 		R.RequestCheck("vignette")
 	end
 end
@@ -351,7 +372,7 @@ local function recentlyGone(now)
 	local list = {}
 	if R.goneVignettes then
 		for _, entry in pairs(R.goneVignettes) do
-			if (now - entry.time) <= R.linkWindow then
+			if math.abs(now - entry.time) <= R.linkWindow then
 				tinsert(list, entry)
 			end
 		end
@@ -359,23 +380,81 @@ local function recentlyGone(now)
 	return list
 end
 
-function R.LinkVignettes(questId, now)
-	local gone = recentlyGone(now)
-	if 0 == #gone then return end
+--	One vanished vignette linked to one quest.  late is how many seconds the vignette
+--	vanished after the quest had been noticed (nil when it vanished first).
+local function linkVignette(vignette, questId, candidates, now, late)
 	local loot = R.lastLoot
 	if nil ~= loot and (now - loot.time) > R.linkWindow then loot = nil end
-	for _, vignette in ipairs(gone) do
-		local entry = R.VignetteEntry(vignette)
-		entry.quests[questId] = (entry.quests[questId] or 0) + 1
-		local npcId = nil
-		if nil ~= loot and nil ~= loot.spawn and loot.spawn == vignette.spawn then
-			npcId = loot.npcId
-			entry.npcs[npcId] = (entry.npcs[npcId] or 0) + 1
-		end
-		--	candidates tells how many vignettes vanished at the same time; 1 is an unambiguous link
-		log(strformat("VIGNETTE_QUEST_LINK: vignetteId=%s name=%s | quest=%d | npcId=%s | coords=%s | candidates=%d",
-			tostring(vignette.id), tostring(vignette.name), questId, tostring(npcId), tostring(vignette.coords), #gone))
+	local entry = R.VignetteEntry(vignette)
+	entry.quests[questId] = (entry.quests[questId] or 0) + 1
+	local npcId = nil
+	if nil ~= loot and nil ~= loot.spawn and loot.spawn == vignette.spawn then
+		npcId = loot.npcId
+		entry.npcs[npcId] = (entry.npcs[npcId] or 0) + 1
 	end
+	--	candidates tells how many vignettes vanished at the same time; 1 is an unambiguous link
+	log(strformat("VIGNETTE_QUEST_LINK: vignetteId=%s name=%s | quest=%d | npcId=%s | coords=%s | candidates=%d%s",
+		tostring(vignette.id), tostring(vignette.name), questId, tostring(npcId), tostring(vignette.coords), candidates,
+		late and strformat(" | late=%.1f", late) or ""))
+end
+
+--  The quest comparison can run before the client removes the vignette of a looted
+--  object.  A quest found without a vanished vignette therefore waits for one for a
+--  short time (see LinkWaiting).  linkNow is the moment the vignettes are matched to,
+--  now the moment of the comparison (they differ when combat delayed it).
+function R.LinkVignettes(questId, linkNow, now)
+	local gone = recentlyGone(linkNow)
+	if 0 == #gone then
+		R.waitingQuests = R.waitingQuests or {}
+		local px, py = playerPosition()
+		R.waitingQuests[questId] = { time = now, delayed = now - linkNow, x = px, y = py }
+		C_Timer.After(R.linkWindow + 1, function() R.ReportUnlinked(questId) end)
+		return
+	end
+	for _, vignette in ipairs(gone) do
+		linkVignette(vignette, questId, #gone, linkNow)
+	end
+end
+
+--  fresh are the vignettes that vanished with the update that is being handled.
+function R.LinkWaiting(now, fresh)
+	local waiting = R.waitingQuests
+	if nil == waiting then return end
+	local quests = {}
+	for questId, entry in pairs(waiting) do
+		if (now - entry.time) <= R.linkWindow then
+			tinsert(quests, questId)
+		end
+	end
+	table.sort(quests)
+	for _, questId in ipairs(quests) do
+		local late = now - waiting[questId].time
+		waiting[questId] = nil
+		for _, vignette in ipairs(fresh) do
+			linkVignette(vignette, questId, #fresh, now, late)
+		end
+	end
+end
+
+--  A quest that stayed without a vignette: log what was near the player, so that a
+--  vignette that does not vanish can be told from one that vanished too early or late.
+function R.ReportUnlinked(questId)
+	local waiting = R.waitingQuests
+	local entry = waiting and waiting[questId]
+	if nil == entry then return end
+	waiting[questId] = nil
+	if not enabled() then return end
+	local near = {}
+	if entry.x and entry.y and R.vignettes then
+		for _, vignette in pairs(R.vignettes) do
+			if vignette.x and vignette.y and math.abs(vignette.x - entry.x) <= 0.015 and math.abs(vignette.y - entry.y) <= 0.015 then
+				tinsert(near, strformat("%s %s", tostring(vignette.id), tostring(vignette.name)))
+			end
+		end
+	end
+	table.sort(near)
+	log(strformat("VIGNETTE_NO_LINK: quest=%d | waited=%d | delayed=%.1f | near=%s",
+		questId, R.linkWindow, entry.delayed or 0, (#near > 0) and tconcat(near, "; ") or "-"))
 end
 
 function R.OnReputation(tag)
@@ -697,6 +776,7 @@ function R.Disable()
 	R.lastLoot = nil
 	R.vignettes = nil
 	R.goneVignettes = nil
+	R.waitingQuests = nil
 	R.recentReputation = nil
 	R.turnedIn = nil
 	R.wantLoginDifference = false
