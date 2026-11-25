@@ -25,7 +25,9 @@
 --								still near the player, and how long combat delayed the comparison)
 --		VIGNETTE_REP_LINK		a vignette that vanished together with a reputation change
 --		QUESTPIN				quest offers that appear or disappear on the map after accepting or turning in a quest
---								(trigger=reset:daily/... or reset:weekly/... when a quest reset happened in between)
+--								(trigger=reset:daily/... or reset:weekly/... when a quest reset happened in between);
+--								renown= is the renown level of every major faction at that moment (account wide), so that a
+--								new account shows at which level an offer first appears
 --
 --	UTF-8 file
 --
@@ -1279,8 +1281,11 @@ function R.ReportOfferChanges(before, after, actionQuestId, trigger, delay, sour
 		local seenKey = strformat("O|%d|%s|%s", questId, event, trigger)
 		if seen[seenKey] then return end
 		seen[seenKey] = true
-		log(strformat("QUESTPIN: %s questId=%d type=%s | trigger=%s delay=%d | coords=%s | hub=%s | source=%s",
-			event, questId, tostring(offer.kind), trigger, delay, coordinatesOf(offer), tostring(offer.hub), source))
+		local renown = "?"
+		local okRenown, text = pcall(function() return renownText(R.ReadRenown(true)) end)
+		if okRenown and text then renown = text end
+		log(strformat("QUESTPIN: %s questId=%d type=%s | trigger=%s delay=%d | coords=%s | hub=%s | source=%s | renown=%s",
+			event, questId, tostring(offer.kind), trigger, delay, coordinatesOf(offer), tostring(offer.hub), source, renown))
 	end
 	for questId, offer in pairs(after) do
 		if nil == before[questId] then report("appeared", questId, offer) end
