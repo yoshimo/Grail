@@ -14,6 +14,9 @@
 --		BOOK_QUEST_LINK			the readable object opened right before such a quest completed
 --		VIGNETTE_QUEST_LINK		a vignette that vanished right before such a quest completed (late=N: it vanished
 --								N seconds after the quest was noticed)
+--		CUTSCENE_START/STOP		a cutscene (it delays the events that follow an interaction)
+--		ACHIEVEMENT_QUEST_LINK	an achievement or criterion earned right before or after such a quest
+--		OBJECT_QUEST_LINK		the world object the player could interact with right before such a quest (no loot window)
 --		VIGNETTE_NO_LINK		a quest was found but no vignette vanished within the link window (with the vignettes
 --								still near the player, and how long combat delayed the comparison)
 --		VIGNETTE_REP_LINK		a vignette that vanished together with a reputation change
@@ -37,6 +40,8 @@ local C_Timer = C_Timer
 
 local R = {
 	version = 1,
+	goneWindow = 30,			-- longer link window for quests that follow a criterion or a cutscene
+	cinematicWindow = 180,	  -- seconds after a cutscene started in which its start is the anchor for vignette links
 	linkWindow = 10,			-- seconds within which two observations are treated as belonging together
 	pollGap = 2,				-- minimum seconds between two comparisons of the completed quests
 	pollGapBusy = 10,			-- the same for triggers that fire very often
@@ -184,6 +189,16 @@ end
 function R.HandleNewlyCompleted(found, reason, deferred)
 	local now = GetTime()
 	local linkNow = deferred or now
+	local window = R.linkWindow
+	--  An interaction that starts a cutscene vanishes the vignette at once, but the quest, the
+	--  criterion and the achievement only arrive when the cutscene is over.
+	local cinema = R.cinematicAt
+	if cinema and (now - cinema) <= R.cinematicWindow then
+		if cinema < linkNow then linkNow = cinema end
+		window = R.goneWindow
+	elseif "criteria" == reason then
+		window = R.goneWindow
+	end
 	local coordinates
 	for _, questId in ipairs(found) do
 		local title = Grail:QuestName(questId) or "UNKNOWN"
@@ -192,11 +207,19 @@ function R.HandleNewlyCompleted(found, reason, deferred)
 			log(strformat("LIGHT_QUEST_COMPLETE [%s]: quest=%d title=%s coords=%s", reason, questId, title, coordinates))
 			R.MarkLightQuestComplete(questId)
 		end
+		local keptFound = {}
+		for _, other in ipairs(R.recentFound or {}) do
+			if (now - other.time) <= 60 then tinsert(keptFound, other) end
+		end
+		tinsert(keptFound, { id = questId, time = now, linked = {} })
+		R.recentFound = keptFound
 		local turnedInAt = R.turnedIn and R.turnedIn[questId]
 		if nil == turnedInAt or (now - turnedInAt) > 3 * R.linkWindow then
 			R.LinkGossip(questId, title, now)
 			R.LinkBook(questId, title, now)
-			R.LinkVignettes(questId, linkNow, now)
+			R.LinkVignettes(questId, linkNow, now, window)
+			R.LinkAchievements(questId, now)
+			R.LinkObject(questId, linkNow, window)
 		end
 	end
 end
@@ -336,7 +359,9 @@ function R.OnVignettesUpdated()
 	local now = GetTime()
 	R.goneVignettes = R.goneVignettes or {}
 	for guid, entry in pairs(R.goneVignettes) do
-		if (now - entry.time) > 3 * R.linkWindow and not R.deferredAt then
+		local keep = 3 * R.linkWindow
+		if R.cinematicAt and (now - R.cinematicAt) <= R.cinematicWindow then keep = R.cinematicWindow end
+		if (now - entry.time) > keep and not R.deferredAt then
 			R.goneVignettes[guid] = nil
 		end
 	end
@@ -368,11 +393,12 @@ function R.VignetteEntry(vignette)
 	return entry
 end
 
-local function recentlyGone(now)
+local function recentlyGone(now, window)
 	local list = {}
+	window = window or R.linkWindow
 	if R.goneVignettes then
 		for _, entry in pairs(R.goneVignettes) do
-			if math.abs(now - entry.time) <= R.linkWindow then
+			if math.abs(now - entry.time) <= window then
 				tinsert(list, entry)
 			end
 		end
@@ -393,21 +419,27 @@ local function linkVignette(vignette, questId, candidates, now, late)
 		entry.npcs[npcId] = (entry.npcs[npcId] or 0) + 1
 	end
 	--	candidates tells how many vignettes vanished at the same time; 1 is an unambiguous link
+	local extra = ""
+	if late then
+		extra = strformat(" | late=%.1f", late)
+	elseif vignette.time and (now - vignette.time) > R.linkWindow then
+		extra = strformat(" | early=%.1f", now - vignette.time)
+	end
 	log(strformat("VIGNETTE_QUEST_LINK: vignetteId=%s name=%s | quest=%d | npcId=%s | coords=%s | candidates=%d%s",
-		tostring(vignette.id), tostring(vignette.name), questId, tostring(npcId), tostring(vignette.coords), candidates,
-		late and strformat(" | late=%.1f", late) or ""))
+		tostring(vignette.id), tostring(vignette.name), questId, tostring(npcId), tostring(vignette.coords), candidates, extra))
 end
 
 --  The quest comparison can run before the client removes the vignette of a looted
 --  object.  A quest found without a vanished vignette therefore waits for one for a
 --  short time (see LinkWaiting).  linkNow is the moment the vignettes are matched to,
 --  now the moment of the comparison (they differ when combat delayed it).
-function R.LinkVignettes(questId, linkNow, now)
-	local gone = recentlyGone(linkNow)
+function R.LinkVignettes(questId, linkNow, now, window)
+	local gone = recentlyGone(linkNow, window)
 	if 0 == #gone then
 		R.waitingQuests = R.waitingQuests or {}
 		local px, py = playerPosition()
-		R.waitingQuests[questId] = { time = now, delayed = now - linkNow, x = px, y = py }
+		R.waitingQuests[questId] = { time = now, delayed = now - linkNow, x = px, y = py,
+			cutscene = R.cinematicAt and (now - R.cinematicAt) or nil }
 		C_Timer.After(R.linkWindow + 1, function() R.ReportUnlinked(questId) end)
 		return
 	end
@@ -453,8 +485,99 @@ function R.ReportUnlinked(questId)
 		end
 	end
 	table.sort(near)
-	log(strformat("VIGNETTE_NO_LINK: quest=%d | waited=%d | delayed=%.1f | near=%s",
-		questId, R.linkWindow, entry.delayed or 0, (#near > 0) and tconcat(near, "; ") or "-"))
+	local now = GetTime()
+	local gone = {}
+	if R.goneVignettes then
+		for _, vignette in pairs(R.goneVignettes) do
+			tinsert(gone, strformat("%s@-%.1fs", tostring(vignette.id), now - vignette.time))
+		end
+	end
+	table.sort(gone)
+	log(strformat("VIGNETTE_NO_LINK: quest=%d | waited=%d | delayed=%.1f | cutscene=%s | near=%s | gone=%s",
+		questId, R.linkWindow, entry.delayed or 0, entry.cutscene and strformat("%.1f", entry.cutscene) or "-",
+		(#near > 0) and tconcat(near, "; ") or "-", (#gone > 0) and tconcat(gone, ", ") or "-"))
+end
+
+--  ----------------------------------------------------------------------------------
+--  Cutscenes, achievements and world objects without a loot window
+--  ----------------------------------------------------------------------------------
+
+function R.OnCutscene(kind, id)
+	R.cinematicAt = GetTime()
+	R.cinematicStopped = nil
+	log(strformat("CUTSCENE_START: %s | id=%s | coords=%s", kind, tostring(id), tostring(Grail:Coordinates())))
+end
+
+function R.OnCutsceneStop(kind)
+	local started = R.cinematicAt
+	if nil == started or R.cinematicStopped then return end
+	R.cinematicStopped = GetTime()
+	log(strformat("CUTSCENE_STOP: %s | seconds=%.1f", kind, R.cinematicStopped - started))
+	R.RequestCheck("cutscene ended")
+end
+
+local function achievementName(achievementId)
+	local ok, name = pcall(function() return (Grail:GetBasicAchievementInfo(achievementId)) end)
+	return ok and name or nil
+end
+
+local function logAchievementLink(questId, entry, quest, late)
+	entry.linked[questId] = true
+	quest.linked[entry] = true
+	log(strformat("ACHIEVEMENT_QUEST_LINK: quest=%d | achievement=%s (%s) | criterion=%s | %s=%.1f",
+		questId, tostring(entry.id), tostring(entry.name), tostring(entry.text),
+		late and "late" or "age", math.abs(late or (quest.time - entry.time))))
+end
+
+--  An achievement or criterion earned: linked to quests that were found shortly before.
+function R.OnAchievement(achievementId, text)
+	local now = GetTime()
+	R.recentAchievements = R.recentAchievements or {}
+	local kept = {}
+	for _, other in ipairs(R.recentAchievements) do
+		if (now - other.time) <= R.goneWindow * 4 then tinsert(kept, other) end
+	end
+	local entry = { id = achievementId, text = text, name = achievementName(achievementId), time = now, linked = {} }
+	tinsert(kept, entry)
+	R.recentAchievements = kept
+	for _, quest in ipairs(R.recentFound or {}) do
+		if (now - quest.time) <= R.linkWindow and not quest.linked[entry] then
+			logAchievementLink(quest.id, entry, quest, now - quest.time)
+		end
+	end
+end
+
+--  A quest found: linked to achievements or criteria earned in the last seconds.
+function R.LinkAchievements(questId, now)
+	local quest
+	for _, found in ipairs(R.recentFound or {}) do
+		if found.id == questId and found.time == now then quest = found end
+	end
+	if nil == quest or nil == R.recentAchievements then return end
+	for _, entry in ipairs(R.recentAchievements) do
+		if (now - entry.time) <= R.goneWindow and not quest.linked[entry] then
+			logAchievementLink(questId, entry, quest)
+		end
+	end
+end
+
+--  The world object the player could interact with (soft target), for objects that give
+--  no loot window, e.g. a telescope.  Only the last object is kept, so read the age.
+function R.OnSoftInteract(guid)
+	pcall(function()
+		if type(guid) == "string" and strsub(guid, 1, 10) == "GameObject" then
+			R.softObject = { id = tonumber(guidPart(guid, 6)), name = UnitName("softinteract"), time = GetTime(), coords = tostring(Grail:Coordinates()) }
+		end
+	end)
+end
+
+function R.LinkObject(questId, linkNow, window)
+	local object = R.softObject
+	if nil == object or math.abs(linkNow - object.time) > window then return end
+	local loot = R.lastLoot
+	if nil ~= loot and math.abs(linkNow - loot.time) <= window then return end   -- the loot window names the object
+	log(strformat("OBJECT_QUEST_LINK: quest=%d | object=%s name=%s | coords=%s | age=%.1f",
+		questId, tostring(object.id), tostring(object.name), tostring(object.coords), linkNow - object.time))
 end
 
 function R.OnReputation(tag)
@@ -720,6 +843,9 @@ local researchEvents = {
 	"VIGNETTES_UPDATED",
 	"MAJOR_FACTION_RENOWN_LEVEL_CHANGED",
 	"COMBAT_TEXT_UPDATE",
+	"CINEMATIC_START", "CINEMATIC_STOP", "PLAY_MOVIE", "STOP_MOVIE",
+	"ACHIEVEMENT_EARNED", "CRITERIA_EARNED",
+	"PLAYER_SOFT_INTERACT_CHANGED",
 	}
 
 local function eventExists(event)
@@ -777,6 +903,11 @@ function R.Disable()
 	R.vignettes = nil
 	R.goneVignettes = nil
 	R.waitingQuests = nil
+	R.cinematicAt = nil
+	R.cinematicStopped = nil
+	R.recentAchievements = nil
+	R.recentFound = nil
+	R.softObject = nil
 	R.recentReputation = nil
 	R.turnedIn = nil
 	R.wantLoginDifference = false
@@ -817,6 +948,13 @@ local handlers = {
 	MAJOR_FACTION_RENOWN_LEVEL_CHANGED = function(factionId, newLevel)
 		R.OnReputation(strformat("renown:%s+%s", tostring(factionId), tostring(newLevel)))
 	end,
+	CINEMATIC_START = function() R.OnCutscene("CINEMATIC_START") end,
+	PLAY_MOVIE = function(movieId) R.OnCutscene("PLAY_MOVIE", movieId) end,
+	CINEMATIC_STOP = function() R.OnCutsceneStop("CINEMATIC_STOP") end,
+	STOP_MOVIE = function() R.OnCutsceneStop("STOP_MOVIE") end,
+	ACHIEVEMENT_EARNED = function(achievementId) R.OnAchievement(achievementId, nil) end,
+	CRITERIA_EARNED = function(achievementId, description) R.OnAchievement(achievementId, description) end,
+	PLAYER_SOFT_INTERACT_CHANGED = function(_, newTarget) R.OnSoftInteract(newTarget) end,
 	COMBAT_TEXT_UPDATE = function(kind)
 		if "FACTION" ~= kind then return end
 		local getInfo = (C_CombatText and C_CombatText.GetCurrentEventInfo) or GetCurrentCombatTextEventInfo
