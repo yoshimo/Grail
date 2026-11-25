@@ -360,7 +360,7 @@ function R.VignetteSnapshot()
 					spawn = guidPart(guid, 7),
 					name = info.name,
 					coords = coordinates,
-					x = px, y = py,
+					x = px, y = py, map = mapId,
 					object = objectGuid,
 					dead = info.isDead and true or nil,
 					}
@@ -426,6 +426,21 @@ local function recentlyGone(now, window)
 	return list
 end
 
+--  Vignettes found with the long window (a criterion or a cutscene delays the quest) are
+--  only used when they vanished within the normal window or lie close to the player;
+--  otherwise a vendor that left the view would be linked to a kill quest.
+local function plausible(list, linkNow)
+	local kept = {}
+	local mapId = playerMap()
+	local px, py = playerPosition()
+	for _, vignette in ipairs(list) do
+		local near = vignette.x and px and mapId == vignette.map
+			and math.abs(vignette.x - px) <= 0.03 and math.abs(vignette.y - py) <= 0.03
+		if math.abs(linkNow - vignette.time) <= R.linkWindow or near then tinsert(kept, vignette) end
+	end
+	return kept
+end
+
 --	One vanished vignette linked to one quest.  late is how many seconds the vignette
 --	vanished after the quest had been noticed (nil when it vanished first).
 local function linkVignette(vignette, questId, candidates, now, late)
@@ -454,7 +469,7 @@ end
 --  short time (see LinkWaiting).  linkNow is the moment the vignettes are matched to,
 --  now the moment of the comparison (they differ when combat delayed it).
 function R.LinkVignettes(questId, linkNow, now, window)
-	local gone = recentlyGone(linkNow, window)
+	local gone = plausible(recentlyGone(linkNow, window), linkNow)
 	if 0 == #gone then
 		R.waitingQuests = R.waitingQuests or {}
 		local px, py = playerPosition()
@@ -799,18 +814,40 @@ function R.RecordVisible(current)
 	end
 end
 
---  A loot window of a source that is already known from a vignette: "looted", and
---  "killed" when it was a creature.  Other sources are only recorded together with a
---  quest (RecordDone), so that ordinary monsters do not fill the table.
+--  Marks the quest of an entry as done at the current levels.
+local function finishDone(entry, questId, root)
+	if nil == entry.coords then
+		local px, py = rootPosition(root)
+		if px then entry.coords = strformat("%d:%.2f,%.2f", root, px * 100, py * 100) end
+	end
+	entry.charDone = C_QuestLog.IsQuestFlaggedCompleted(questId) and true or false
+	if C_QuestLog.IsQuestFlaggedCompletedOnAccount then
+		entry.accountDone = C_QuestLog.IsQuestFlaggedCompletedOnAccount(questId) and true or false
+	end
+	note(entry, "done")
+end
+
+--  A loot window.  A source that is already known from a vignette gets "looted" (and
+--  "killed" for a creature).  A kill quest is flagged when the creature dies, before the
+--  loot window opens: a quest that found no source waits 30 s for the loot (pendingDone).
+--  Other sources are not recorded, so that ordinary monsters do not fill the table.
 function R.RecordLoot()
 	local loot = R.lastLoot
 	if nil == loot or nil == loot.guid then return end
 	local root = onWatchedMap(playerMap())
 	if not root then return end
 	local kind, sourceId, spawn = parseGuid(loot.guid)
+	local pending = R.pendingDone
+	if pending and (GetTime() - pending.time) > 30 then
+		R.pendingDone = nil
+		pending = nil
+	end
 	local entry = spawn and R.spawnIndex and R.spawnIndex[spawn]
 	if nil == entry and sourceId and R.sourceIndex and R.sourceIndex[sourceId] then
 		entry = next(R.sourceIndex[sourceId])
+	end
+	if nil == entry and pending then
+		entry = getEntry(nil, loot.guid, nil)
 	end
 	if nil == entry then return end
 	if nil == entry.coords then
@@ -819,6 +856,11 @@ function R.RecordLoot()
 	end
 	if "npc" == entry.kind or "npc" == kind then note(entry, "killed") end
 	note(entry, "looted")
+	if pending and nil == entry.quest then
+		R.pendingDone = nil
+		entry = retarget(entry, nil, pending.questId)
+		finishDone(entry, pending.questId, root)
+	end
 end
 
 --  A quest found on a watched map: tied to the loot source of the last seconds (the
@@ -827,7 +869,7 @@ end
 function R.RecordDone(questId, linkNow, window)
 	local root = onWatchedMap(playerMap())
 	if not root then return end
-	local gone = recentlyGone(linkNow, window)
+	local gone = plausible(recentlyGone(linkNow, window), linkNow)
 	local entry
 	local loot = R.lastLoot
 	if loot and loot.guid and math.abs(linkNow - loot.time) <= window then
@@ -842,16 +884,11 @@ function R.RecordDone(questId, linkNow, window)
 	elseif 1 == #gone then
 		entry = getEntry(gone[1].id, gone[1].object, questId)
 	end
-	if nil == entry then return end
-	if nil == entry.coords then
-		local px, py = rootPosition(root)
-		if px then entry.coords = strformat("%d:%.2f,%.2f", root, px * 100, py * 100) end
+	if nil == entry then
+		R.pendingDone = { questId = questId, time = GetTime() }
+		return
 	end
-	entry.charDone = C_QuestLog.IsQuestFlaggedCompleted(questId) and true or false
-	if C_QuestLog.IsQuestFlaggedCompletedOnAccount then
-		entry.accountDone = C_QuestLog.IsQuestFlaggedCompletedOnAccount(questId) and true or false
-	end
-	note(entry, "done")
+	finishDone(entry, questId, root)
 end
 
 --  Quests that are completed on the account but not for this character: no level is
@@ -1340,6 +1377,7 @@ function R.Disable()
 	R.sightingSeen = nil
 	R.spawnIndex = nil
 	R.sourceIndex = nil
+	R.pendingDone = nil
 	R.softTarget = nil
 	if R.absentTicker then
 		R.absentTicker:Cancel()
