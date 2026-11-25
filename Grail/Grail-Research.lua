@@ -17,6 +17,10 @@
 --		CUTSCENE_START/STOP		a cutscene (it delays the events that follow an interaction)
 --		ACHIEVEMENT_QUEST_LINK	an achievement or criterion earned right before or after such a quest
 --		OBJECT_QUEST_LINK		the world object the player could interact with right before such a quest (no loot window)
+--		RENOWN_SIGHTING			a new best renown level (all major factions) for a stage (seen, killed, looted, done: lowest;
+--								denied, absent: highest) of a vignette, source and quest on a watched map; the table is
+--								GDE.renownSightings, account wide, one entry per vignette, source and quest
+--		RESEARCH_ERROR			an error inside the renown code (it is caught so that the other data keeps coming)
 --		VIGNETTE_NO_LINK		a quest was found but no vignette vanished within the link window (with the vignettes
 --								still near the player, and how long combat delayed the comparison)
 --		VIGNETTE_REP_LINK		a vignette that vanished together with a reputation change
@@ -42,6 +46,7 @@ local R = {
 	version = 1,
 	goneWindow = 30,			-- longer link window for quests that follow a criterion or a cutscene
 	cinematicWindow = 180,	  -- seconds after a cutscene started in which its start is the anchor for vignette links
+	renownMaps = { [2413] = true },	-- maps (and their sub maps) whose vignettes are recorded with the renown levels
 	linkWindow = 10,			-- seconds within which two observations are treated as belonging together
 	pollGap = 2,				-- minimum seconds between two comparisons of the completed quests
 	pollGapBusy = 10,			-- the same for triggers that fire very often
@@ -71,6 +76,12 @@ local function log(message)
 	if Grail.GDE.debug then
 		securePrint(message)
 	end
+end
+
+--	Runs new code so that an error in it is logged and does not stop the older data collection.
+local function safe(func, ...)
+	local ok, err = pcall(func, ...)
+	if not ok then log("RESEARCH_ERROR: " .. tostring(err)) end
 end
 
 local function playerMap()
@@ -220,6 +231,7 @@ function R.HandleNewlyCompleted(found, reason, deferred)
 			R.LinkVignettes(questId, linkNow, now, window)
 			R.LinkAchievements(questId, now)
 			R.LinkObject(questId, linkNow, window)
+			safe(R.RecordDone, questId, linkNow, window)
 		end
 	end
 end
@@ -338,12 +350,19 @@ function R.VignetteSnapshot()
 						coordinates = strformat("%d:%.2f,%.2f", mapId, px * 100, py * 100)
 					end
 				end
+				local objectGuid
+				if info.objectGUID then
+					local ok, text = pcall(tostring, info.objectGUID)
+					if ok then objectGuid = text end
+				end
 				snapshot[guid] = {
 					id = info.vignetteID or tonumber(guidPart(guid, 6)),
 					spawn = guidPart(guid, 7),
 					name = info.name,
 					coords = coordinates,
 					x = px, y = py,
+					object = objectGuid,
+					dead = info.isDead and true or nil,
 					}
 			end
 		end
@@ -355,6 +374,7 @@ function R.OnVignettesUpdated()
 	local current = R.VignetteSnapshot()
 	local previous = R.vignettes
 	R.vignettes = current
+	safe(R.RecordVisible, current)
 	if nil == previous then return end		-- the first snapshot only sets the baseline
 	local now = GetTime()
 	R.goneVignettes = R.goneVignettes or {}
@@ -499,6 +519,410 @@ function R.ReportUnlinked(questId)
 end
 
 --  ----------------------------------------------------------------------------------
+--  Renown levels at which a vignette, its source and its quest were observed.  The data
+--  is account wide (GDE), keeps no character or realm name, and does not depend on
+--  quest titles or vignette names, so that wrong assumptions can be found out.
+--
+--  One entry per combination of vignette, source (npc or object id) and quest.  Each
+--  stage keeps the best level per major faction:
+--	  seen, killed, looted, done   lowest level at which it happened (the loot can
+--								   happen at another level than the vignette is seen)
+--	  denied, absent			   highest level at which an interaction was refused
+--								   or a known vignette was missing close by
+--  ----------------------------------------------------------------------------------
+
+--  Renown level of every major faction we can find; unknown or locked counts as 0.
+function R.ReadRenown(force)
+	local now = GetTime()
+	if not force and R.renown and R.renownAt and (now - R.renownAt) < 5 then return R.renown end
+	local levels = {}
+	if C_MajorFactions then
+		local ids = { [2704] = true }	   -- Hara'ti, always included
+		local function add(list)
+			if type(list) == "table" then
+				for _, id in ipairs(list) do ids[id] = true end
+			end
+		end
+		if C_MajorFactions.GetMajorFactionIDs then
+			local ok, list = pcall(C_MajorFactions.GetMajorFactionIDs)
+			if ok then add(list) end
+			for expansion = 9, 12 do
+				local ok2, list2 = pcall(C_MajorFactions.GetMajorFactionIDs, expansion)
+				if ok2 then add(list2) end
+			end
+		end
+		for id in pairs(ids) do
+			local level
+			if C_MajorFactions.GetCurrentRenownLevel then
+				local ok, value = pcall(C_MajorFactions.GetCurrentRenownLevel, id)
+				if ok then level = value end
+			end
+			if nil == level and C_MajorFactions.GetMajorFactionData then
+				local ok, data = pcall(C_MajorFactions.GetMajorFactionData, id)
+				if ok and type(data) == "table" then level = data.renownLevel end
+			end
+			levels[id] = tonumber(level) or 0
+		end
+	end
+	R.renown, R.renownAt = levels, now
+	return levels
+end
+
+local function renownText(levels)
+	local ids = {}
+	for id in pairs(levels) do tinsert(ids, id) end
+	table.sort(ids)
+	local parts = {}
+	for _, id in ipairs(ids) do tinsert(parts, strformat("%d:%d", id, levels[id])) end
+	return tconcat(parts, ",")
+end
+
+--  The watched map (see R.renownMaps) that mapId is or belongs to, nil otherwise.  A cave
+--  or a sub zone has its own map id; its parents are followed up to the watched map.
+local function onWatchedMap(mapId)
+	for _ = 1, 6 do
+		if nil == mapId or 0 == mapId then return nil end
+		if R.renownMaps[mapId] then return mapId end
+		local info = C_Map and C_Map.GetMapInfo and C_Map.GetMapInfo(mapId)
+		mapId = info and info.parentMapID
+	end
+	return nil
+end
+
+local minStages = { seen = true, killed = true, looted = true, done = true }
+local maxStages = { denied = true, absent = true }
+local stageNames = { "seen", "killed", "looted", "done", "denied", "absent" }
+
+local function sightings()
+	local gde = Grail.GDE
+	if nil == gde then return nil end
+	gde.renownSightings = gde.renownSightings or {}
+	return gde.renownSightings
+end
+
+local function parseGuid(guid)
+	if type(guid) ~= "string" then return nil, nil, nil end
+	local prefix = strmatch(guid, "^(%a+)-")
+	local kind
+	if "Creature" == prefix then kind = "npc"
+	elseif "GameObject" == prefix then kind = "object" end
+	return kind, tonumber(guidPart(guid, 6)), guidPart(guid, 7)
+end
+
+--  The client build is part of the key: this client can report a public test realm as
+--  "_retail_" (IsTestBuild() is false there), so the build is what keeps the data of a test
+--  realm and of the live realm apart.
+local function currentBuild()
+	return tostring((select(2, GetBuildInfo())))
+end
+
+local function keyOf(vignetteId, sourceId, questId, build)
+	return strformat("%s|%s|%s|%s", tostring(build or currentBuild()), tostring(vignetteId or "?"),
+		tostring(sourceId or "?"), tostring(questId or "?"))
+end
+
+local function newEntry(vignetteId, kind, sourceId, questId)
+	local entry = { vignette = vignetteId, kind = kind, sourceId = sourceId, quest = questId,
+		n = {}, build = currentBuild() }
+	for _, stage in ipairs(stageNames) do
+		entry[stage] = {}
+		entry.n[stage] = 0
+	end
+	return entry
+end
+
+--  Runtime indexes: spawn id (part 7 of the object GUID) and source id to the entries.
+local function indexEntry(entry, spawn)
+	R.spawnIndex = R.spawnIndex or {}
+	R.sourceIndex = R.sourceIndex or {}
+	if spawn then R.spawnIndex[spawn] = entry end
+	if entry.sourceId then
+		local set = R.sourceIndex[entry.sourceId]
+		if nil == set then
+			set = {}
+			R.sourceIndex[entry.sourceId] = set
+		end
+		set[entry] = true
+	end
+end
+
+--  entry is absorbed by target: best level per faction and stage, counters added.
+local function mergeEntries(target, entry)
+	target.n = target.n or {}
+	for _, stage in ipairs(stageNames) do
+		target[stage] = target[stage] or {}
+		for factionId, level in pairs(entry[stage] or {}) do
+			local old = target[stage][factionId]
+			if nil == old or (maxStages[stage] and level > old) or (minStages[stage] and level < old) then
+				target[stage][factionId] = level
+			end
+		end
+		target.n[stage] = (target.n[stage] or 0) + ((entry.n and entry.n[stage]) or 0)
+	end
+	target.coords = target.coords or entry.coords
+	target.name = target.name or entry.name
+	target.kind = target.kind or entry.kind
+	target.doneByAccount = target.doneByAccount or entry.doneByAccount
+	if R.spawnIndex then
+		for spawn, other in pairs(R.spawnIndex) do
+			if other == entry then R.spawnIndex[spawn] = target end
+		end
+	end
+	local set = entry.sourceId and R.sourceIndex and R.sourceIndex[entry.sourceId]
+	if set then
+		set[entry] = nil
+		set[target] = true
+	end
+end
+
+--  Fills in a vignette id or a quest that was not known when the entry was made.  A
+--  known value is never replaced.  The entry may be merged into an existing one.
+local function retarget(entry, vignetteId, questId)
+	local all = sightings()
+	local oldKey = keyOf(entry.vignette, entry.sourceId, entry.quest, entry.build)
+	local newVignette = entry.vignette or vignetteId
+	local newQuest = entry.quest or questId
+	local newKey = keyOf(newVignette, entry.sourceId, newQuest, entry.build)
+	if newKey == oldKey then return entry end
+	entry.vignette, entry.quest = newVignette, newQuest
+	all[oldKey] = nil
+	local target = all[newKey]
+	if target and target ~= entry then
+		mergeEntries(target, entry)
+		return target
+	end
+	all[newKey] = entry
+	return entry
+end
+
+function R.BuildSightingIndex()
+	R.spawnIndex, R.sourceIndex = {}, {}
+	local all = sightings()
+	if nil == all then return end
+	local old = {}
+	for key, entry in pairs(all) do
+		if type(entry) == "table" and entry.build and nil == strmatch(key, "^" .. tostring(entry.build) .. "|.+|.+|") then
+			tinsert(old, key)
+		end
+	end
+	for _, key in ipairs(old) do
+		local entry = all[key]
+		all[key] = nil
+		local newKey = keyOf(entry.vignette, entry.sourceId, entry.quest, entry.build)
+		if all[newKey] then
+			mergeEntries(all[newKey], entry)
+		else
+			all[newKey] = entry
+		end
+	end
+	for _, entry in pairs(all) do indexEntry(entry, nil) end
+end
+
+--  The entry for a vignette and the GUID of its object (or of a loot source).  The spawn
+--  id of the GUID ties a vignette seen earlier to the loot and to the quest.
+local function getEntry(vignetteId, guid, questId)
+	local all = sightings()
+	if nil == all then return nil end
+	local kind, sourceId, spawn = parseGuid(guid)
+	local known = spawn and R.spawnIndex and R.spawnIndex[spawn]
+	if known then return retarget(known, vignetteId, questId) end
+	local key = keyOf(vignetteId, sourceId, questId)
+	local entry = all[key]
+	if nil == entry then
+		entry = newEntry(vignetteId, kind, sourceId, questId)
+		all[key] = entry
+	end
+	entry.kind = entry.kind or kind
+	indexEntry(entry, spawn)
+	return entry
+end
+
+--  One observation of a stage at the current renown levels.
+local function note(entry, stage, extra)
+	local levels = R.ReadRenown()
+	entry[stage] = entry[stage] or {}
+	entry.n = entry.n or {}
+	entry.n[stage] = (entry.n[stage] or 0) + 1
+	local known = entry[stage]
+	local improved = false
+	for factionId, level in pairs(levels) do
+		local old = known[factionId]
+		if nil == old or (maxStages[stage] and level > old) or (minStages[stage] and level < old) then
+			known[factionId] = level
+			improved = true
+		end
+	end
+	if improved then
+		log(strformat("RENOWN_SIGHTING: vignette=%s source=%s:%s quest=%s | stage=%s | renown=%s | coords=%s | n=%d%s",
+			tostring(entry.vignette or "?"), tostring(entry.kind or "?"), tostring(entry.sourceId or "?"),
+			tostring(entry.quest or "?"), stage, renownText(levels), tostring(entry.coords), entry.n[stage], extra or ""))
+	end
+end
+
+local function rootPosition(root)
+	if C_Map and C_Map.GetPlayerMapPosition then
+		local position = C_Map.GetPlayerMapPosition(root, "player")
+		if position then return position.x, position.y end
+	end
+	return nil, nil
+end
+
+--  Called with every vignette snapshot: vignettes of a watched map that appear are
+--  recorded once per GUID and session as "seen" ("killed" as well when the vignette
+--  shows a dead creature).
+function R.RecordVisible(current)
+	local root = onWatchedMap(playerMap())
+	if not root then return end
+	R.sightingSeen = R.sightingSeen or {}
+	local count = 0
+	for _ in pairs(R.sightingSeen) do count = count + 1 end
+	if count > 2000 then R.sightingSeen = {} end
+	for guid, vignette in pairs(current) do
+		if nil ~= vignette.id and not R.sightingSeen[guid] then
+			R.sightingSeen[guid] = true
+			--  Coordinates on the watched map itself, not on the sub map the player stands in.
+			local coords = vignette.coords
+			if C_VignetteInfo and C_VignetteInfo.GetVignettePosition then
+				local position = C_VignetteInfo.GetVignettePosition(guid, root)
+				if position then
+					coords = strformat("%d:%.2f,%.2f", root, position.x * 100, position.y * 100)
+				end
+			end
+			local entry = getEntry(vignette.id, vignette.object, nil)
+			if entry then
+				entry.name = vignette.name or entry.name
+				entry.coords = coords or entry.coords
+				if vignette.dead then note(entry, "killed") end
+				note(entry, "seen")
+			end
+		end
+	end
+end
+
+--  A loot window of a source that is already known from a vignette: "looted", and
+--  "killed" when it was a creature.  Other sources are only recorded together with a
+--  quest (RecordDone), so that ordinary monsters do not fill the table.
+function R.RecordLoot()
+	local loot = R.lastLoot
+	if nil == loot or nil == loot.guid then return end
+	local root = onWatchedMap(playerMap())
+	if not root then return end
+	local kind, sourceId, spawn = parseGuid(loot.guid)
+	local entry = spawn and R.spawnIndex and R.spawnIndex[spawn]
+	if nil == entry and sourceId and R.sourceIndex and R.sourceIndex[sourceId] then
+		entry = next(R.sourceIndex[sourceId])
+	end
+	if nil == entry then return end
+	if nil == entry.coords then
+		local px, py = rootPosition(root)
+		if px then entry.coords = strformat("%d:%.2f,%.2f", root, px * 100, py * 100) end
+	end
+	if "npc" == entry.kind or "npc" == kind then note(entry, "killed") end
+	note(entry, "looted")
+end
+
+--  A quest found on a watched map: tied to the loot source of the last seconds (the
+--  source is created here if no vignette was seen, which is the case when the loot is
+--  possible at a lower level than the vignette) or to the one vignette that vanished.
+function R.RecordDone(questId, linkNow, window)
+	local root = onWatchedMap(playerMap())
+	if not root then return end
+	local gone = recentlyGone(linkNow, window)
+	local entry
+	local loot = R.lastLoot
+	if loot and loot.guid and math.abs(linkNow - loot.time) <= window then
+		entry = getEntry(nil, loot.guid, questId)
+		if entry and nil == entry.vignette and 1 == #gone then
+			entry = retarget(entry, gone[1].id, questId)
+		end
+		if entry and 0 == ((entry.n and entry.n.looted) or 0) then
+			if "npc" == entry.kind then note(entry, "killed") end
+			note(entry, "looted")
+		end
+	elseif 1 == #gone then
+		entry = getEntry(gone[1].id, gone[1].object, questId)
+	end
+	if nil == entry then return end
+	if nil == entry.coords then
+		local px, py = rootPosition(root)
+		if px then entry.coords = strformat("%d:%.2f,%.2f", root, px * 100, py * 100) end
+	end
+	entry.charDone = C_QuestLog.IsQuestFlaggedCompleted(questId) and true or false
+	if C_QuestLog.IsQuestFlaggedCompletedOnAccount then
+		entry.accountDone = C_QuestLog.IsQuestFlaggedCompletedOnAccount(questId) and true or false
+	end
+	note(entry, "done")
+end
+
+--  Quests that are completed on the account but not for this character: no level is
+--  known for them, they only get the marker.
+function R.MarkAccountDone()
+	local all = sightings()
+	if nil == all or nil == C_QuestLog.IsQuestFlaggedCompletedOnAccount then return end
+	for _, entry in pairs(all) do
+		if entry.quest and C_QuestLog.IsQuestFlaggedCompletedOnAccount(entry.quest) then
+			entry.doneByAccount = true
+		end
+	end
+end
+
+--  An interaction that was refused shortly after the player could interact with a
+--  known source: the level is below the one that is needed ("denied" keeps the highest).
+function R.OnError(message)
+	local target = R.softTarget
+	if nil == target or (GetTime() - target.time) > 5 then return end
+	if not onWatchedMap(playerMap()) then return end
+	local set = R.sourceIndex and R.sourceIndex[target.id]
+	if nil == set then return end
+	for entry in pairs(set) do
+		entry.deniedText = entry.deniedText or {}
+		local texts = 0
+		for _ in pairs(entry.deniedText) do texts = texts + 1 end
+		if entry.deniedText[message] or texts < 5 then
+			entry.deniedText[message] = (entry.deniedText[message] or 0) + 1
+		end
+		note(entry, "denied", " | text=" .. tostring(message))
+	end
+end
+
+--  Every few seconds on a watched map: close to a known vignette whose quest nobody has
+--  done, but the vignette is not there: "absent" keeps the highest level at which that
+--  happened.  Together with "seen" this brackets the level at which it appears.
+function R.CheckAbsent()
+	if not enabled() then return end
+	local root = onWatchedMap(playerMap())
+	if not root or nil == R.vignettes then return end
+	local all = sightings()
+	if nil == all then return end
+	local px, py = rootPosition(root)
+	if nil == px then return end
+	R.absentAt = R.absentAt or {}
+	local now = GetTime()
+	for key, entry in pairs(all) do
+		if entry.quest and entry.vignette and entry.coords and (now - (R.absentAt[key] or -999)) > 60 then
+			local map, x, y = strmatch(entry.coords, "^(%d+):([%d%.]+),([%d%.]+)")
+			if tonumber(map) == root and math.abs(tonumber(x) / 100 - px) <= 0.012 and math.abs(tonumber(y) / 100 - py) <= 0.012 then
+				local charDone = C_QuestLog.IsQuestFlaggedCompleted(entry.quest)
+				local accountDone = C_QuestLog.IsQuestFlaggedCompletedOnAccount and C_QuestLog.IsQuestFlaggedCompletedOnAccount(entry.quest)
+				if not charDone and not accountDone then
+					local present = false
+					for _, vignette in pairs(R.vignettes) do
+						if vignette.id == entry.vignette then
+							present = true
+							break
+						end
+					end
+					if not present then
+						R.absentAt[key] = now
+						note(entry, "absent")
+					end
+				end
+			end
+		end
+	end
+end
+
+--  ----------------------------------------------------------------------------------
 --  Cutscenes, achievements and world objects without a loot window
 --  ----------------------------------------------------------------------------------
 
@@ -565,6 +989,8 @@ end
 --  no loot window, e.g. a telescope.  Only the last object is kept, so read the age.
 function R.OnSoftInteract(guid)
 	pcall(function()
+		local kind, id = parseGuid(guid)
+		if kind then R.softTarget = { id = id, kind = kind, time = GetTime() } end
 		if type(guid) == "string" and strsub(guid, 1, 10) == "GameObject" then
 			R.softObject = { id = tonumber(guidPart(guid, 6)), name = UnitName("softinteract"), time = GetTime(), coords = tostring(Grail:Coordinates()) }
 		end
@@ -619,9 +1045,10 @@ function R.OnLootOpened()
 	pcall(function()
 		local guid = GetLootSourceInfo(1)
 		if guid then
-			R.lastLoot = { npcId = tonumber(guidPart(guid, 6)), spawn = guidPart(guid, 7), time = GetTime() }
+			R.lastLoot = { npcId = tonumber(guidPart(guid, 6)), spawn = guidPart(guid, 7), time = GetTime(), guid = guid }
 		end
 	end)
+	safe(R.RecordLoot)
 end
 
 --	Brings the links recorded by earlier versions (one entry per spawn and source text)
@@ -845,7 +1272,7 @@ local researchEvents = {
 	"COMBAT_TEXT_UPDATE",
 	"CINEMATIC_START", "CINEMATIC_STOP", "PLAY_MOVIE", "STOP_MOVIE",
 	"ACHIEVEMENT_EARNED", "CRITERIA_EARNED",
-	"PLAYER_SOFT_INTERACT_CHANGED",
+	"PLAYER_SOFT_INTERACT_CHANGED", "UI_ERROR_MESSAGE",
 	}
 
 local function eventExists(event)
@@ -882,6 +1309,12 @@ function R.Enable(atLogin)
 	end
 	R.PrimeCompleted()
 	R.vignettes = nil
+	R.renown = nil
+	R.sightingSeen = nil
+	safe(R.BuildSightingIndex)
+	safe(R.MarkAccountDone)
+	if R.absentTicker then R.absentTicker:Cancel() end
+	if C_Timer and C_Timer.NewTicker then R.absentTicker = C_Timer.NewTicker(10, function() safe(R.CheckAbsent) end) end
 	if atLogin then
 		R.wantLoginDifference = true
 		R.TryLoginDifference()
@@ -903,6 +1336,15 @@ function R.Disable()
 	R.vignettes = nil
 	R.goneVignettes = nil
 	R.waitingQuests = nil
+	R.renown = nil
+	R.sightingSeen = nil
+	R.spawnIndex = nil
+	R.sourceIndex = nil
+	R.softTarget = nil
+	if R.absentTicker then
+		R.absentTicker:Cancel()
+		R.absentTicker = nil
+	end
 	R.cinematicAt = nil
 	R.cinematicStopped = nil
 	R.recentAchievements = nil
@@ -946,6 +1388,7 @@ local handlers = {
 	CRITERIA_UPDATE = function() R.RequestCheck("criteria", R.pollGapBusy) end,
 	VIGNETTES_UPDATED = function() R.OnVignettesUpdated() end,
 	MAJOR_FACTION_RENOWN_LEVEL_CHANGED = function(factionId, newLevel)
+		R.renown = nil
 		R.OnReputation(strformat("renown:%s+%s", tostring(factionId), tostring(newLevel)))
 	end,
 	CINEMATIC_START = function() R.OnCutscene("CINEMATIC_START") end,
@@ -955,6 +1398,7 @@ local handlers = {
 	ACHIEVEMENT_EARNED = function(achievementId) R.OnAchievement(achievementId, nil) end,
 	CRITERIA_EARNED = function(achievementId, description) R.OnAchievement(achievementId, description) end,
 	PLAYER_SOFT_INTERACT_CHANGED = function(_, newTarget) R.OnSoftInteract(newTarget) end,
+	UI_ERROR_MESSAGE = function(first, second) safe(R.OnError, type(second) == "string" and second or tostring(first)) end,
 	COMBAT_TEXT_UPDATE = function(kind)
 		if "FACTION" ~= kind then return end
 		local getInfo = (C_CombatText and C_CombatText.GetCurrentEventInfo) or GetCurrentCombatTextEventInfo
