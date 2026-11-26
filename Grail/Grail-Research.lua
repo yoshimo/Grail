@@ -28,6 +28,10 @@
 --								(trigger=reset:daily/... or reset:weekly/... when a quest reset happened in between);
 --								renown= is the renown level of every major faction at that moment (account wide), so that a
 --								new account shows at which level an offer first appears
+--		GOSSIP					what an NPC offers in its gossip: offered and active quests with level, trivial, frequency,
+--								repeatable and complete, and the gossip options (once per NPC and content per session)
+--		QUEST_GREETING			the same for NPCs that use the older greeting frame
+--		QUEST_DETAIL			a quest shown directly (single quest NPC, item, shared quest) that no gossip listed
 --
 --	UTF-8 file
 --
@@ -280,6 +284,104 @@ function R.OnGossipShow()
 	local targetName, npcId, coordinates = Grail:TargetInformation()
 	local options = C_GossipInfo and C_GossipInfo.GetOptions and C_GossipInfo.GetOptions() or {}
 	R.gossip = { npcName = targetName, npcId = npcId, coords = coordinates, options = options }
+	safe(R.LogGossip, targetName, npcId, coordinates, options)
+end
+
+--	----------------------------------------------------------------------------------
+--	What an NPC offers.  Grail records accepted and turned in quests itself; these lines
+--	add the quests that were offered but not taken, their level (trivial quests have no
+--	map pin, so the map scan misses them) and the gossip options.  The same content of
+--	the same NPC is written once per session.
+--	----------------------------------------------------------------------------------
+
+local function questText(quest)
+	local flags = {}
+	if quest.level and quest.level > 0 then tinsert(flags, tostring(quest.level)) end
+	if quest.trivial then tinsert(flags, "trivial") end
+	if quest.frequency and quest.frequency > 0 then tinsert(flags, "frequency=" .. tostring(quest.frequency)) end
+	if quest.repeatable then tinsert(flags, "repeatable") end
+	if quest.complete then tinsert(flags, "complete") end
+	local text = strformat("%s %s", tostring(quest.id), tostring(quest.title))
+	if #flags > 0 then text = text .. "[" .. tconcat(flags, " ") .. "]" end
+	return text
+end
+
+--	kind is GOSSIP, QUEST_GREETING or QUEST_DETAIL; offered and active are lists of
+--	{ id, title, level, trivial, frequency, repeatable, complete }.
+function R.LogOffers(kind, npcName, npcId, coordinates, offered, active, options)
+	local offeredParts, activeParts, optionParts, keyParts = {}, {}, {}, {}
+	local offeredIds = {}
+	for _, quest in ipairs(offered) do
+		tinsert(offeredParts, questText(quest))
+		tinsert(keyParts, "o" .. tostring(quest.id))
+		if quest.id then offeredIds[quest.id] = true end
+	end
+	for _, quest in ipairs(active) do
+		tinsert(activeParts, questText(quest))
+		tinsert(keyParts, "a" .. tostring(quest.id) .. (quest.complete and "c" or ""))
+	end
+	for _, option in ipairs(options or {}) do
+		tinsert(optionParts, strformat("%s %s", tostring(option.gossipOptionID), tostring(option.name)))
+		tinsert(keyParts, "g" .. tostring(option.gossipOptionID))
+	end
+	if "QUEST_DETAIL" ~= kind then
+		R.lastOffered = { npcId = npcId, ids = offeredIds, time = GetTime() }
+	end
+	if #keyParts == 0 then return end
+	local key = strformat("%s|%s|%s", kind, tostring(npcId), tconcat(keyParts, ","))
+	R.offersLogged = R.offersLogged or {}
+	if R.offersLogged[key] then return end
+	R.offersLogged[key] = true
+	local line = strformat("%s: npc=%s(%s) coords=%s level=%s", kind, tostring(npcName), tostring(npcId), tostring(coordinates), tostring(UnitLevel("player")))
+	if #offeredParts > 0 then line = line .. " | offered=" .. tconcat(offeredParts, ", ") end
+	if #activeParts > 0 then line = line .. " | active=" .. tconcat(activeParts, ", ") end
+	if #optionParts > 0 then line = line .. " | options=" .. tconcat(optionParts, ", ") end
+	log(line)
+end
+
+local function gossipQuests(list, withComplete)
+	local quests = {}
+	for _, info in ipairs(list or {}) do
+		tinsert(quests, { id = info.questID, title = info.title, level = info.questLevel, trivial = info.isTrivial,
+			frequency = info.frequency, repeatable = info.repeatable, complete = withComplete and info.isComplete })
+	end
+	return quests
+end
+
+function R.LogGossip(npcName, npcId, coordinates, options)
+	if nil == C_GossipInfo then return end
+	local offered = gossipQuests(C_GossipInfo.GetAvailableQuests and C_GossipInfo.GetAvailableQuests(), false)
+	local active = gossipQuests(C_GossipInfo.GetActiveQuests and C_GossipInfo.GetActiveQuests(), true)
+	R.LogOffers("GOSSIP", npcName, npcId, coordinates, offered, active, options)
+end
+
+--	NPCs without gossip show their quests in the older greeting frame.
+function R.OnQuestGreeting()
+	local npcName, npcId, coordinates = Grail:TargetInformation()
+	local offered, active = {}, {}
+	for index = 1, (GetNumAvailableQuests and GetNumAvailableQuests() or 0) do
+		local trivial, frequency, repeatable, _, questId
+		if GetAvailableQuestInfo then trivial, frequency, repeatable, _, questId = GetAvailableQuestInfo(index) end
+		tinsert(offered, { id = questId, title = GetAvailableTitle and GetAvailableTitle(index), level = GetAvailableLevel and GetAvailableLevel(index),
+			trivial = trivial, frequency = frequency, repeatable = repeatable })
+	end
+	for index = 1, (GetNumActiveQuests and GetNumActiveQuests() or 0) do
+		local title, complete
+		if GetActiveTitle then title, complete = GetActiveTitle(index) end
+		tinsert(active, { id = GetActiveQuestID and GetActiveQuestID(index), title = title, complete = complete })
+	end
+	R.LogOffers("QUEST_GREETING", npcName, npcId, coordinates, offered, active, nil)
+end
+
+--	A quest shown directly (an NPC with a single quest, an item, a shared quest).  It is not
+--	written when the gossip or greeting of the same NPC listed it within the last minute.
+function R.OnQuestDetail()
+	local questId = GetQuestID and GetQuestID()
+	if nil == questId or 0 == questId then return end
+	local npcName, npcId, coordinates = Grail:TargetInformation()
+	local last = R.lastOffered
+	if last and last.npcId == npcId and last.ids[questId] and (GetTime() - last.time) <= 60 then return end
+	R.LogOffers("QUEST_DETAIL", npcName, npcId, coordinates, { { id = questId, title = GetTitleText and GetTitleText() } }, {}, nil)
 end
 
 function R.OnGossipSelected(byIndex, value)
@@ -1308,6 +1410,7 @@ local researchEvents = {
 	"ITEM_TEXT_READY",
 	"LOOT_OPENED", "LOOT_CLOSED",
 	"QUEST_DETAIL", "QUEST_PROGRESS", "QUEST_COMPLETE", "QUEST_ACCEPTED", "QUEST_TURNED_IN",
+	"QUEST_GREETING",
 	"CRITERIA_UPDATE",
 	"VIGNETTES_UPDATED",
 	"MAJOR_FACTION_RENOWN_LEVEL_CHANGED",
@@ -1395,6 +1498,8 @@ function R.Disable()
 	R.softObject = nil
 	R.recentReputation = nil
 	R.turnedIn = nil
+	R.offersLogged = nil
+	R.lastOffered = nil
 	R.wantLoginDifference = false
 end
 
@@ -1410,7 +1515,11 @@ local handlers = {
 	ITEM_TEXT_READY = function() R.OnItemTextReady() end,
 	LOOT_OPENED = function() R.OnLootOpened() end,
 	LOOT_CLOSED = function() R.RequestCheck("loot") end,
-	QUEST_DETAIL = function() R.CaptureBaseline("QUEST_DETAIL") end,
+	QUEST_DETAIL = function()
+		R.CaptureBaseline("QUEST_DETAIL")
+		safe(R.OnQuestDetail)
+	end,
+	QUEST_GREETING = function() safe(R.OnQuestGreeting) end,
 	QUEST_PROGRESS = function() R.CaptureBaseline("QUEST_PROGRESS") end,
 	QUEST_COMPLETE = function() R.CaptureBaseline("QUEST_COMPLETE") end,
 	--	Older clients pass (questIndex, questId), newer ones only (questId).
