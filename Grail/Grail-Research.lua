@@ -26,7 +26,8 @@
 --								e.g. a second telescope of a peaks achievement; only completed counts, quantities are
 --								ignored; watched is every achievement that CRITERIA_EARNED or CRITERIA_COMPLETE named in
 --								this session; source= lists what the player just did (loot source, world object in
---								reach, cutscene, creature in the target) for telescopes, killed creatures and treasures
+--								reach, cutscene, creature in the target) for telescopes, killed creatures and treasures;
+--								announced=true when CRITERIA_EARNED already named the same criterion (then no second link)
 --		OBJECT_QUEST_LINK		the world object the player could interact with right before such a quest (no loot window)
 --		RENOWN_SIGHTING			a new best renown level (all major factions) for a stage (seen, killed, looted, done: lowest;
 --								denied, absent: highest) of a vignette, source and quest on a watched map; the table is
@@ -34,7 +35,8 @@
 --		RESEARCH_ERROR			an error inside the renown code (it is caught so that the other data keeps coming)
 --		VIGNETTE_NO_LINK		a quest was found but no vignette vanished within the link window (with the vignettes
 --								still near the player, and how long combat delayed the comparison)
---		VIGNETTE_REP_LINK		a vignette that vanished together with a reputation change
+--		VIGNETTE_REP_LINK		a vignette that vanished together with a reputation change (rep=Name+amount, found by
+--								comparing the standings on UPDATE_FACTION; the combat text is secret since 12.x)
 --		QUESTPIN				quest offers that appear or disappear on the map after accepting or turning in a quest
 --								(trigger=reset:daily/... or reset:weekly/... when a quest reset happened in between);
 --								renown= is the renown level of every major faction at that moment (account wide), so that a
@@ -1207,6 +1209,18 @@ function R.OnCriteriaComplete(criteriaId)
 	R.OnAchievement(achievementId, text, "criteria-complete", nil, criteriaId)
 end
 
+--  True when CRITERIA_EARNED already named this criterion a moment ago.
+local function announced(achievementId, text)
+	local now = GetTime()
+	for _, entry in ipairs(R.recentAchievements or {}) do
+		if entry.id == achievementId and entry.text == text and (now - entry.time) <= R.goneWindow * 4
+			and ("criterion" == entry.kind or "criterion-account" == entry.kind) then
+			return true
+		end
+	end
+	return false
+end
+
 function R.CheckCriteria()
 	if nil == R.watchedAchievements or nil == R.criteriaState then return end
 	local coordinates, source
@@ -1221,10 +1235,14 @@ function R.CheckCriteria()
 			if old and criterion.completed and not old.completed then
 				coordinates = coordinates or tostring(Grail:Coordinates())
 				source = source or criteriaSource()
-				log(strformat("ACHIEVEMENT_PROGRESS: achievement=%d (%s) | criterion=%d id=%s (%s) type=%s asset=%s | source=%s | coords=%s",
+				local wasAnnounced = announced(achievementId, criterion.text)
+				log(strformat("ACHIEVEMENT_PROGRESS: achievement=%d (%s) | criterion=%d id=%s (%s) type=%s asset=%s | announced=%s | source=%s | coords=%s",
 					achievementId, tostring(achievementName(achievementId)), index, tostring(criterion.id), tostring(criterion.text),
-					tostring(criterion.type), tostring(criterion.asset), source, coordinates))
-				R.OnAchievement(achievementId, criterion.text, "progress", R.goneWindow)
+					tostring(criterion.type), tostring(criterion.asset), tostring(wasAnnounced), source, coordinates))
+				--  The announced criterion is linked already; this line only adds its id, type and asset.
+				if not wasAnnounced then
+					R.OnAchievement(achievementId, criterion.text, "progress", R.goneWindow)
+				end
 			end
 		end
 	end
@@ -1263,6 +1281,58 @@ function R.LinkObject(questId, linkNow, window)
 	if nil ~= loot and math.abs(linkNow - loot.time) <= window then return end   -- the loot window names the object
 	log(strformat("OBJECT_QUEST_LINK: quest=%d | object=%s name=%s | coords=%s | age=%.1f",
 		questId, tostring(object.id), tostring(object.name), tostring(object.coords), linkNow - object.time))
+end
+
+--  Reputation without the combat text, whose faction and amount are secret values since 12.x:
+--  the standings are compared shortly after UPDATE_FACTION.  Major factions count with their
+--  renown progress (a new renown level comes as its own event), the other factions with their
+--  standing in the reputation list (factions under a collapsed header are not seen).
+local function reputationSnapshot()
+	local state = {}
+	local function put(id, name, level, value)
+		if nil == id or nil == value then return end
+		if issecretvalue and (issecretvalue(name) or issecretvalue(level) or issecretvalue(value)) then return end
+		state[id] = { name = name, level = level or 0, value = value }
+	end
+	local major = {}
+	if C_MajorFactions and C_MajorFactions.GetMajorFactionIDs and C_MajorFactions.GetMajorFactionData then
+		for _, id in ipairs(C_MajorFactions.GetMajorFactionIDs() or {}) do
+			major[id] = true
+			local data = C_MajorFactions.GetMajorFactionData(id)
+			if data then put(id, data.name, data.renownLevel, data.renownReputationEarned) end
+		end
+	end
+	if C_Reputation and C_Reputation.GetNumFactions and C_Reputation.GetFactionDataByIndex then
+		for index = 1, C_Reputation.GetNumFactions() or 0 do
+			local data = C_Reputation.GetFactionDataByIndex(index)
+			if data and data.factionID and 0 ~= data.factionID and not major[data.factionID] then
+				put(data.factionID, data.name, 0, data.currentStanding)
+			end
+		end
+	end
+	return state
+end
+
+function R.CheckReputation()
+	R.reputationPending = false
+	if not enabled() then return end
+	local current = reputationSnapshot()
+	local before = R.reputationState
+	R.reputationState = current
+	if nil == before then return end
+	for id, now in pairs(current) do
+		local old = before[id]
+		if old and now.level == old.level and now.value ~= old.value then
+			R.OnReputation(strformat("%s%+d", tostring(now.name), now.value - old.value))
+		end
+	end
+end
+
+--  UPDATE_FACTION comes in bursts; one comparison for each burst.
+function R.RequestReputationCheck()
+	if R.reputationPending then return end
+	R.reputationPending = true
+	C_Timer.After(0.3, function() safe(R.CheckReputation) end)
 end
 
 function R.OnReputation(tag)
@@ -1532,7 +1602,7 @@ local researchEvents = {
 	"CRITERIA_UPDATE",
 	"VIGNETTES_UPDATED",
 	"MAJOR_FACTION_RENOWN_LEVEL_CHANGED",
-	"COMBAT_TEXT_UPDATE",
+	"UPDATE_FACTION",
 	"CINEMATIC_START", "CINEMATIC_STOP", "PLAY_MOVIE", "STOP_MOVIE",
 	"ACHIEVEMENT_EARNED", "CRITERIA_EARNED", "CRITERIA_COMPLETE",
 	"PLAYER_SOFT_INTERACT_CHANGED", "UI_ERROR_MESSAGE",
@@ -1571,6 +1641,8 @@ function R.Enable(atLogin)
 		end
 	end
 	R.PrimeCompleted()
+	R.reputationState = nil
+	safe(R.CheckReputation)
 	R.watchedAchievements = {}
 	R.criteriaState = {}
 	R.criteriaSeen = nil
@@ -1621,6 +1693,8 @@ function R.Disable()
 	R.recentFound = nil
 	R.softObject = nil
 	R.recentReputation = nil
+	R.reputationState = nil
+	R.reputationPending = false
 	R.turnedIn = nil
 	R.offersLogged = nil
 	R.lastOffered = nil
@@ -1679,15 +1753,7 @@ local handlers = {
 	CRITERIA_COMPLETE = function(criteriaId) safe(R.OnCriteriaComplete, criteriaId) end,
 	PLAYER_SOFT_INTERACT_CHANGED = function(_, newTarget) R.OnSoftInteract(newTarget) end,
 	UI_ERROR_MESSAGE = function(first, second) safe(R.OnError, type(second) == "string" and second or tostring(first)) end,
-	COMBAT_TEXT_UPDATE = function(kind)
-		if "FACTION" ~= kind then return end
-		local getInfo = (C_CombatText and C_CombatText.GetCurrentEventInfo) or GetCurrentCombatTextEventInfo
-		if nil == getInfo then return end
-		local factionName, amount = getInfo()
-		if nil ~= factionName then
-			R.OnReputation(strformat("%s+%s", tostring(factionName), tostring(amount)))
-		end
-	end,
+	UPDATE_FACTION = function() R.RequestReputationCheck() end,
 	}
 
 frame:SetScript("OnEvent", function(_, event, ...)
