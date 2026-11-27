@@ -15,7 +15,18 @@
 --		VIGNETTE_QUEST_LINK		a vignette that vanished right before such a quest completed (late=N: it vanished
 --								N seconds after the quest was noticed)
 --		CUTSCENE_START/STOP		a cutscene (it delays the events that follow an interaction)
---		ACHIEVEMENT_QUEST_LINK	an achievement or criterion earned right before or after such a quest
+--		ACHIEVEMENT_QUEST_LINK	an achievement, a criterion or achievement progress right before or after such a quest
+--								(kind=earned, criterion, criterion-account, criteria-complete or progress; criteriaId only
+--								for criteria-complete)
+--		CRITERIA_EARNED			every criterion the game announces (achievement, text, already earned on the account)
+--								with source= (see ACHIEVEMENT_PROGRESS)
+--		CRITERIA_COMPLETE		every completed criterion the game reports by its id only, once per id and session; the
+--								achievement is named when it is one of the watched achievements
+--		ACHIEVEMENT_PROGRESS	a criterion of a watched achievement that became completed without an event of its own,
+--								e.g. a second telescope of a peaks achievement; only completed counts, quantities are
+--								ignored; watched is every achievement that CRITERIA_EARNED or CRITERIA_COMPLETE named in
+--								this session; source= lists what the player just did (loot source, world object in
+--								reach, cutscene, creature in the target) for telescopes, killed creatures and treasures
 --		OBJECT_QUEST_LINK		the world object the player could interact with right before such a quest (no loot window)
 --		RENOWN_SIGHTING			a new best renown level (all major factions) for a stage (seen, killed, looted, done: lowest;
 --								denied, absent: highest) of a vignette, source and quest on a watched map; the table is
@@ -160,6 +171,8 @@ function R.RunCheck()
 		return
 	end
 	R.lastPoll = GetTime()
+	--  Criteria first, so that a quest found in this comparison is linked to them right away.
+	safe(R.CheckCriteria)
 	local ids = C_QuestLog.GetAllCompletedQuestIDs()
 	if not ids then return end
 	local found
@@ -1089,25 +1102,130 @@ end
 local function logAchievementLink(questId, entry, quest, late)
 	entry.linked[questId] = true
 	quest.linked[entry] = true
-	log(strformat("ACHIEVEMENT_QUEST_LINK: quest=%d | achievement=%s (%s) | criterion=%s | %s=%.1f",
-		questId, tostring(entry.id), tostring(entry.name), tostring(entry.text),
+	log(strformat("ACHIEVEMENT_QUEST_LINK: quest=%d | achievement=%s (%s) | criterion=%s criteriaId=%s | kind=%s | %s=%.1f",
+		questId, tostring(entry.id), tostring(entry.name), tostring(entry.text), tostring(entry.criteriaId), tostring(entry.kind),
 		late and "late" or "age", math.abs(late or (quest.time - entry.time))))
 end
 
---  An achievement or criterion earned: linked to quests that were found shortly before.
-function R.OnAchievement(achievementId, text)
+--  Achievement progress without a hard coded list.  ACHIEVEMENT_EARNED and CRITERIA_EARNED name
+--  the achievement, CRITERIA_COMPLETE only the criterion, and CRITERIA_UPDATE nothing at all;
+--  a criterion can also change without any of the first three.  So every achievement that a
+--  criterion event named in this session is watched: its criteria are compared on every check of
+--  the completed quests, which catches e.g. a second telescope of the same peaks achievement.
+local function criteriaSnapshot(achievementId)
+	local state = {}
+	if not (GetAchievementNumCriteria and GetAchievementCriteriaInfo) then return state end
+	for index = 1, GetAchievementNumCriteria(achievementId) or 0 do
+		local text, criteriaType, completed, _, _, _, _, assetId, _, criteriaId = GetAchievementCriteriaInfo(achievementId, index)
+		state[index] = { text = text, type = criteriaType, completed = completed and true or false, asset = assetId, id = criteriaId }
+	end
+	return state
+end
+
+function R.WatchAchievement(achievementId)
+	if nil == achievementId or nil == R.watchedAchievements or R.watchedAchievements[achievementId] then return end
+	R.watchedAchievements[achievementId] = true
+	R.criteriaState[achievementId] = criteriaSnapshot(achievementId)
+end
+
+--  An achievement or criterion earned, or achievement progress: linked to quests that were
+--  found shortly before.  Progress is only seen at the next comparison, hence its longer window.
+function R.OnAchievement(achievementId, text, kind, window, criteriaId)
 	local now = GetTime()
 	R.recentAchievements = R.recentAchievements or {}
 	local kept = {}
 	for _, other in ipairs(R.recentAchievements) do
 		if (now - other.time) <= R.goneWindow * 4 then tinsert(kept, other) end
 	end
-	local entry = { id = achievementId, text = text, name = achievementName(achievementId), time = now, linked = {} }
+	kind = kind or (nil ~= text and "criterion" or "earned")
+	local entry = { id = achievementId, text = text, criteriaId = criteriaId, time = now, linked = {}, kind = kind,
+		name = nil ~= achievementId and achievementName(achievementId) or nil }
 	tinsert(kept, entry)
 	R.recentAchievements = kept
 	for _, quest in ipairs(R.recentFound or {}) do
-		if (now - quest.time) <= R.linkWindow and not quest.linked[entry] then
+		if (now - quest.time) <= (window or R.linkWindow) and not quest.linked[entry] then
 			logAchievementLink(quest.id, entry, quest, now - quest.time)
+		end
+	end
+	--  An earned achievement cannot progress any more.
+	if "earned" ~= kind and "progress" ~= kind then safe(R.WatchAchievement, achievementId) end
+end
+
+--  What the player just did, for criteria of telescopes, killed creatures and looted treasures:
+--  the loot source, the world object in reach, a cutscene and the creature in the target, each
+--  with its age in seconds.
+local function criteriaSource()
+	local now = GetTime()
+	local parts = {}
+	local loot = R.lastLoot
+	if loot and (now - loot.time) <= R.goneWindow then
+		tinsert(parts, strformat("loot:%s:%s@%.0f", tostring((parseGuid(loot.guid))), tostring(loot.npcId), now - loot.time))
+	end
+	local object = R.softObject
+	if object and (now - object.time) <= R.goneWindow then
+		tinsert(parts, strformat("object:%s:%s@%.0f", tostring(object.id), tostring(object.name), now - object.time))
+	end
+	if R.cinematicAt and (now - R.cinematicAt) <= R.cinematicWindow then
+		tinsert(parts, strformat("cutscene@%.0f", now - R.cinematicAt))
+	end
+	local kind, id = parseGuid(UnitGUID and UnitGUID("target"))
+	if "npc" == kind then
+		tinsert(parts, strformat("target:%s:%s%s", tostring(id), tostring(UnitName("target")),
+			(UnitIsDead and UnitIsDead("target")) and ":dead" or ""))
+	end
+	return #parts > 0 and tconcat(parts, " / ") or "-"
+end
+
+function R.OnCriteriaEarned(achievementId, description, earnedOnAccount)
+	log(strformat("CRITERIA_EARNED: achievement=%s (%s) | criterion=%s | earnedOnAccount=%s | source=%s | coords=%s",
+		tostring(achievementId), tostring(achievementName(achievementId)), tostring(description),
+		tostring(earnedOnAccount), criteriaSource(), tostring(Grail:Coordinates())))
+	R.OnAchievement(achievementId, description, earnedOnAccount and "criterion-account" or "criterion")
+end
+
+--  Only the criterion is named; its achievement is looked for among the watched ones.
+function R.OnCriteriaComplete(criteriaId)
+	criteriaId = tonumber(criteriaId)
+	if nil == criteriaId then return end
+	local achievementId, text
+	if GetAchievementCriteriaInfoByID then
+		for watched in pairs(R.watchedAchievements or {}) do
+			local ok, found = pcall(GetAchievementCriteriaInfoByID, watched, criteriaId)
+			if ok and nil ~= found then
+				achievementId, text = watched, found
+				break
+			end
+		end
+	end
+	R.criteriaSeen = R.criteriaSeen or {}
+	if not R.criteriaSeen[criteriaId] then
+		R.criteriaSeen[criteriaId] = true
+		log(strformat("CRITERIA_COMPLETE: criteriaId=%d | achievement=%s (%s) | criterion=%s | source=%s | coords=%s",
+			criteriaId, tostring(achievementId), tostring(nil ~= achievementId and achievementName(achievementId) or nil),
+			tostring(text), criteriaSource(), tostring(Grail:Coordinates())))
+	end
+	R.OnAchievement(achievementId, text, "criteria-complete", nil, criteriaId)
+end
+
+function R.CheckCriteria()
+	if nil == R.watchedAchievements or nil == R.criteriaState then return end
+	local coordinates, source
+	for achievementId in pairs(R.watchedAchievements) do
+		local before = R.criteriaState[achievementId]
+		local current = criteriaSnapshot(achievementId)
+		R.criteriaState[achievementId] = current
+		for index, criterion in pairs(current) do
+			local old = before and before[index]
+			--  Only a criterion that became completed counts; without an earlier state (achievement
+			--  data that arrived late) there is nothing to compare.
+			if old and criterion.completed and not old.completed then
+				coordinates = coordinates or tostring(Grail:Coordinates())
+				source = source or criteriaSource()
+				log(strformat("ACHIEVEMENT_PROGRESS: achievement=%d (%s) | criterion=%d id=%s (%s) type=%s asset=%s | source=%s | coords=%s",
+					achievementId, tostring(achievementName(achievementId)), index, tostring(criterion.id), tostring(criterion.text),
+					tostring(criterion.type), tostring(criterion.asset), source, coordinates))
+				R.OnAchievement(achievementId, criterion.text, "progress", R.goneWindow)
+			end
 		end
 	end
 end
@@ -1416,7 +1534,7 @@ local researchEvents = {
 	"MAJOR_FACTION_RENOWN_LEVEL_CHANGED",
 	"COMBAT_TEXT_UPDATE",
 	"CINEMATIC_START", "CINEMATIC_STOP", "PLAY_MOVIE", "STOP_MOVIE",
-	"ACHIEVEMENT_EARNED", "CRITERIA_EARNED",
+	"ACHIEVEMENT_EARNED", "CRITERIA_EARNED", "CRITERIA_COMPLETE",
 	"PLAYER_SOFT_INTERACT_CHANGED", "UI_ERROR_MESSAGE",
 	}
 
@@ -1453,6 +1571,9 @@ function R.Enable(atLogin)
 		end
 	end
 	R.PrimeCompleted()
+	R.watchedAchievements = {}
+	R.criteriaState = {}
+	R.criteriaSeen = nil
 	R.vignettes = nil
 	R.renown = nil
 	R.sightingSeen = nil
@@ -1494,6 +1615,9 @@ function R.Disable()
 	R.cinematicAt = nil
 	R.cinematicStopped = nil
 	R.recentAchievements = nil
+	R.watchedAchievements = nil
+	R.criteriaState = nil
+	R.criteriaSeen = nil
 	R.recentFound = nil
 	R.softObject = nil
 	R.recentReputation = nil
@@ -1548,7 +1672,11 @@ local handlers = {
 	CINEMATIC_STOP = function() R.OnCutsceneStop("CINEMATIC_STOP") end,
 	STOP_MOVIE = function() R.OnCutsceneStop("STOP_MOVIE") end,
 	ACHIEVEMENT_EARNED = function(achievementId) R.OnAchievement(achievementId, nil) end,
-	CRITERIA_EARNED = function(achievementId, description) R.OnAchievement(achievementId, description) end,
+	--	The third value says whether the achievement was already earned on the account.
+	CRITERIA_EARNED = function(achievementId, description, earnedOnAccount)
+		safe(R.OnCriteriaEarned, achievementId, description, earnedOnAccount)
+	end,
+	CRITERIA_COMPLETE = function(criteriaId) safe(R.OnCriteriaComplete, criteriaId) end,
 	PLAYER_SOFT_INTERACT_CHANGED = function(_, newTarget) R.OnSoftInteract(newTarget) end,
 	UI_ERROR_MESSAGE = function(first, second) safe(R.OnError, type(second) == "string" and second or tostring(first)) end,
 	COMBAT_TEXT_UPDATE = function(kind)
